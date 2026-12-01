@@ -1,0 +1,17 @@
+{
+  "name": "AntigravityWeb",
+  "short_name": "Antigravity",
+  "description": "Self-hosted web workbench for Google Antigravity",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b1120",
+  "theme_color": "#4f46e5",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

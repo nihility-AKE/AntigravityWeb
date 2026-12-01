@@ -1,0 +1,614 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark" data-layout="software-engineering">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="theme-color" content="#090d16" />
+  <title>反重力 Antigravity — 云端工作台</title>
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
+  <link rel="manifest" href="/manifest.json" />
+
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.9.0/styles/github-dark.min.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.min.css" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- ================= 划词引用浮动气泡 ================= -->
+  <div id="selection-popup" class="selection-popup hidden">
+    <button type="button" id="sel-quote-btn" class="sel-btn">❝ 引用追问 <kbd>Ctrl+L</kbd></button>
+    <button type="button" id="sel-comment-btn" class="sel-btn hidden">💬 批注</button>
+  </div>
+
+  <!-- ================= 登录界面 ================= -->
+  <div id="login-view" class="login-screen hidden">
+    <div class="login-card">
+      <div class="login-brand">
+        <img src="/static/icon.svg" alt="Antigravity" class="brand-logo-lg" />
+        <h1>反重力 · Antigravity</h1>
+        <p class="subtitle">私有化部署 Web 工作台 · 跨设备安全登录</p>
+      </div>
+      <form id="login-form" autocomplete="on">
+        <label for="login-password">访问密码</label>
+        <div class="password-input-wrap">
+          <input type="password" id="login-password" placeholder="请输入服务器访问密码…" required autofocus />
+          <button type="button" id="toggle-pw-btn" class="icon-btn" title="显示/隐藏密码">👁️</button>
+        </div>
+        <div id="login-error" class="alert-error hidden"></div>
+        <button type="submit" id="login-submit-btn" class="primary-btn full-width">登录工作台</button>
+      </form>
+      <div class="login-footer-hint">
+        服务器终端可执行 <code>sudo agyweb password</code> 查看或重置密码
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= 反重力 2.0 统一工作台 ================= -->
+  <div id="workbench-view" class="agy-workbench hidden">
+    <div id="sidebar-backdrop" class="mobile-backdrop hidden"></div>
+
+    <!-- 1. 左侧统一导航栏 -->
+    <aside id="sidebar" class="agy-sidebar">
+      <div class="sidebar-top">
+        <div class="brand-bar">
+          <div class="brand-left">
+            <img src="/static/icon.svg" alt="Antigravity" class="brand-logo-sm" />
+            <span class="brand-name">反重力 Antigravity</span>
+          </div>
+          <div class="brand-actions">
+            <button id="open-palette-btn" class="icon-btn" title="全局搜索与命令面板 (Ctrl+K)">🔍</button>
+            <button id="new-conv-top-btn" class="icon-btn accent-icon-btn" title="新建对话">＋</button>
+          </div>
+        </div>
+
+        <!-- 视图切换 -->
+        <nav class="sidebar-nav">
+          <button class="nav-pill active" data-surface="chat">💬 对话列表</button>
+          <button class="nav-pill" data-surface="schedules">⏰ 定时任务</button>
+          <button class="nav-pill" data-surface="customizations">🧩 扩展与定制</button>
+        </nav>
+      </div>
+
+      <!-- 项目与独立临时空间树 -->
+      <div id="sidebar-tree-wrap" class="sidebar-scroll">
+        <div class="tree-group">
+          <div class="tree-group-header">
+            <span>项目工作区</span>
+            <button id="new-project-btn" class="tree-hdr-btn" title="新建或导入项目">＋</button>
+          </div>
+          <div id="projects-tree"></div>
+        </div>
+
+        <div class="tree-group">
+          <div class="tree-group-header">
+            <span>独立临时对话</span>
+            <button id="new-standalone-btn" class="tree-hdr-btn" title="新建独立临时对话">＋</button>
+          </div>
+          <div id="standalone-tree"></div>
+        </div>
+      </div>
+
+      <!-- 侧边栏底部状态栏 -->
+      <div class="sidebar-bottom">
+        <div id="engine-status-pill" class="engine-badge" title="点击打开引擎授权与全局设置">
+          <span id="engine-dot" class="status-dot"></span>
+          <span id="engine-label">检测引擎…</span>
+        </div>
+        <div class="bottom-icons">
+          <button id="theme-toggle-btn" class="icon-btn" title="切换暗色/亮色主题">🌙</button>
+          <button id="open-settings-btn" class="icon-btn" title="系统与项目设置 (Ctrl+,)">⚙️</button>
+          <button id="logout-btn" class="icon-btn" title="退出登录">🚪</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- 2. 中间主画布 -->
+    <main class="agy-center">
+      <!-- ===== 视图 A：对话画布 ===== -->
+      <div id="surface-chat" class="surface-view">
+        <header class="conv-topbar">
+          <div class="topbar-left">
+            <button id="mobile-menu-btn" class="icon-btn mobile-only" title="展开导航菜单">☰</button>
+            <div class="conv-title-wrap">
+              <h2 id="active-conv-title" class="conv-title">新建对话</h2>
+              <span id="active-scope-badge" class="scope-chip">默认工作区</span>
+            </div>
+          </div>
+
+          <div class="topbar-right">
+            <span id="layout-mode-badge" class="layout-badge" title="点击切换「软件工程模式 / 知识协作模式」">软件工程模式</span>
+            <button id="toggle-overview-btn" class="topbar-btn active" title="显示/隐藏会话概览面板 (Ctrl+Alt+O)">
+              <span>📋</span><span class="hide-xs">概览</span>
+            </button>
+            <button id="toggle-sidepanel-btn" class="topbar-btn" title="显示/隐藏多标签侧边栏 (Ctrl+Shift+B)">
+              <span>◫</span><span class="hide-xs">侧边栏</span>
+              <span id="open-tabs-badge" class="mini-count hidden">0</span>
+            </button>
+          </div>
+        </header>
+
+        <div class="conv-body-row">
+          <!-- 对话流 + 输入器 -->
+          <div class="chat-column">
+            <div id="messages-scroll" class="messages-scroll">
+              <!-- 空对话引导页 -->
+              <div id="home-welcome" class="home-welcome">
+                <img src="/static/icon.svg" alt="Antigravity" class="welcome-orb" />
+                <h3 id="welcome-heading">今天想构建什么？</h3>
+                <p class="welcome-sub">
+                  支持 <code>@</code> 模糊引用文件/规则/历史对话、划词 <code>引用追问 (Ctrl+L)</code>、右侧<strong>会话概览</strong>与多标签页终端/代码审查。
+                </p>
+                <div class="starter-cards">
+                  <button class="starter-card" data-prompt="/demo">
+                    <span class="starter-tag">全功能演示</span>
+                    <strong>✨ 运行反重力 2.0 交互演示</strong>
+                    <span>体验工具执行组、子代理卡片、实施方案审批与代码变更审查 (+14 -0)</span>
+                  </button>
+                  <button class="starter-card" data-prompt="/plan 为当前项目设计一套可扩展的插件鉴权中间件方案">
+                    <span class="starter-tag">/plan 规划工作流</span>
+                    <strong>📋 先制定实施方案再执行</strong>
+                    <span>先在右侧独立标签页审阅方案与添加批注，确认后再点击「批准执行」</span>
+                  </button>
+                  <button class="starter-card" data-action="open-terminal">
+                    <span class="starter-tag">内置终端</span>
+                    <strong>🖥️ 打开多标签终端登录 agy CLI</strong>
+                    <span>在右侧独立标签页启动命令行终端并保持后台连接</span>
+                  </button>
+                </div>
+              </div>
+
+              <div id="messages-list" class="messages-list"></div>
+            </div>
+
+            <!-- 输入框区域 -->
+            <div class="composer-area">
+              <!-- 消息排队提示条 -->
+              <div id="queued-banner" class="queued-banner hidden">
+                <span>⏳ 已排队下一条消息：<strong id="queued-preview"></strong></span>
+                <div class="queued-actions">
+                  <button type="button" id="queued-send-now-btn" class="mini-btn">立即中断并发送</button>
+                  <button type="button" id="queued-cancel-btn" class="mini-btn">取消排队</button>
+                </div>
+              </div>
+
+              <!-- @ 引用悬浮菜单 -->
+              <div id="mention-popover" class="floating-menu hidden">
+                <div class="floating-menu-hdr">
+                  <span>@ 添加上下文引用 (↑↓ 选择 · Enter 插入 · Esc 关闭)</span>
+                </div>
+                <div id="mention-list" class="floating-menu-list"></div>
+              </div>
+
+              <!-- / 斜杠命令悬浮菜单 -->
+              <div id="slash-popover" class="floating-menu hidden">
+                <div class="floating-menu-hdr">
+                  <span>/ 斜杠指令与工作流</span>
+                </div>
+                <div id="slash-list" class="floating-menu-list"></div>
+              </div>
+
+              <div class="composer-card">
+                <!-- 已挂载的上下文胶囊 -->
+                <div id="context-chips" class="context-chips hidden"></div>
+
+                <textarea
+                  id="chat-input"
+                  rows="2"
+                  placeholder="向反重力提问或下达开发任务… 输入 @ 引用文件/规则/对话，输入 / 唤出工作流指令"
+                ></textarea>
+
+                <div class="composer-bar">
+                  <div class="composer-left">
+                    <button type="button" id="add-context-btn" class="icon-btn" title="添加上下文引用 (@)">＋</button>
+                    <label class="icon-btn cursor-pointer" title="上传本地文件到当前工作区">
+                      📎
+                      <input type="file" id="composer-upload-input" multiple hidden />
+                    </label>
+
+                    <select id="composer-project-select" class="pill-select" title="选择目标项目或独立空间"></select>
+                    <select id="composer-model-select" class="pill-select" title="选择模型"></select>
+                    <select id="composer-effort-select" class="pill-select" title="思考深度">
+                      <option value="">思考: 默认</option>
+                      <option value="low">思考: 低</option>
+                      <option value="medium">思考: 中</option>
+                      <option value="high">思考: 高</option>
+                      <option value="xhigh">思考: 极高</option>
+                    </select>
+                    <select id="composer-preset-select" class="pill-select" title="工具执行权限预设">
+                      <option value="inherit">权限: 跟随上级</option>
+                      <option value="request-review">🔒 逐项审批</option>
+                      <option value="default">🛡️ 默认沙盒</option>
+                      <option value="auto">⚡ 智能自动</option>
+                      <option value="turbo">🚀 全速免审</option>
+                    </select>
+                  </div>
+
+                  <div class="composer-right">
+                    <button type="button" id="abort-btn" class="danger-btn hidden">⏹ 停止</button>
+                    <button type="button" id="send-btn" class="primary-btn send-btn">发送 ➤</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 右侧会话概览面板 (Overview Panel) -->
+          <aside id="overview-panel" class="overview-panel">
+            <div class="overview-hdr">
+              <span class="overview-title">会话概览</span>
+              <div class="overview-hdr-btns">
+                <div class="dropdown-wrap">
+                  <button id="overview-customize-btn" class="icon-btn mini-icon" title="自定义显示分组">⋮</button>
+                  <div id="overview-customize-menu" class="customize-dropdown hidden">
+                    <div class="cust-menu-title">显示分组开关</div>
+                    <label><input type="checkbox" data-ov-sec="subagents" checked /> 子代理</label>
+                    <label><input type="checkbox" data-ov-sec="tasks" checked /> 后台任务</label>
+                    <label><input type="checkbox" data-ov-sec="artifacts" checked /> 生成产物</label>
+                    <label><input type="checkbox" data-ov-sec="modified_files" checked /> 已修改文件</label>
+                    <label><input type="checkbox" data-ov-sec="uploads" checked /> 已上传文件</label>
+                  </div>
+                </div>
+                <button id="overview-close-btn" class="icon-btn mini-icon" title="隐藏概览面板 (Ctrl+Alt+O)">✕</button>
+              </div>
+            </div>
+
+            <!-- 顶部快捷入口行 -->
+            <div class="overview-launchers">
+              <button class="ov-launcher-row se-only" id="ov-open-review">
+                <span>🔀 变更审查</span>
+                <span id="ov-review-stats" class="diff-stat-pill">+0 -0</span>
+              </button>
+              <button class="ov-launcher-row" id="ov-open-files">
+                <span id="ov-files-label">📂 项目文件</span>
+                <span class="muted-arrow">›</span>
+              </button>
+              <button class="ov-launcher-row se-only" id="ov-open-terminal">
+                <span>🖥️ 终端命令行</span>
+                <span class="muted-arrow">＋ 新建</span>
+              </button>
+              <button class="ov-launcher-row" id="ov-open-plugins">
+                <span>🧩 插件与 MCP</span>
+                <span class="muted-arrow">›</span>
+              </button>
+            </div>
+
+            <!-- 动态汇总分组 -->
+            <div id="overview-sections" class="overview-sections"></div>
+          </aside>
+        </div>
+      </div>
+
+      <!-- ===== 视图 B：定时任务与自动化 ===== -->
+      <div id="surface-schedules" class="surface-view hidden">
+        <header class="conv-topbar">
+          <div class="topbar-left">
+            <button class="icon-btn mobile-only surface-menu-trigger">☰</button>
+            <h2 class="conv-title">⏰ 定时任务与后台自动化</h2>
+          </div>
+          <button id="new-schedule-btn" class="primary-btn">＋ 新建定时任务</button>
+        </header>
+        <div class="surface-content-pad">
+          <p class="hint-text">配置周期性运行的后台 Agent 巡检、单元测试回归或报告汇总任务，关闭浏览器后仍在服务器后台按时执行。</p>
+          <div id="schedules-list" class="cards-grid"></div>
+        </div>
+      </div>
+
+      <!-- ===== 视图 C：扩展与定制中心 ===== -->
+      <div id="surface-customizations" class="surface-view hidden">
+        <header class="conv-topbar">
+          <div class="topbar-left">
+            <button class="icon-btn mobile-only surface-menu-trigger">☰</button>
+            <h2 class="conv-title">🧩 扩展与定制中心</h2>
+          </div>
+          <button id="refresh-cust-btn" class="mini-btn">🔄 重新扫描目录</button>
+        </header>
+        <div class="surface-content-pad">
+          <p class="hint-text">自动发现全局 <code>~/.gemini/</code> 与当前项目工作区 <code>.agents/</code> 下的插件、技能 (Skills)、规则 (Rules) 与 MCP 服务。</p>
+          <div id="customizations-container" class="cust-sections"></div>
+        </div>
+      </div>
+    </main>
+
+    <!-- 3. 右侧多标签页辅助侧边栏 -->
+    <section id="aux-side-panel" class="aux-side-panel hidden">
+      <div class="aux-tabbar-wrap">
+        <div id="aux-tabs" class="aux-tabs"></div>
+        <div class="aux-window-btns">
+          <button id="aux-new-term-btn" class="icon-btn mini-icon se-only" title="新建终端标签页">＋🖥️</button>
+          <button id="aux-maximize-btn" class="icon-btn mini-icon" title="最大化/还原侧边栏 (Ctrl+Shift+M)">⛶</button>
+          <button id="aux-close-pane-btn" class="icon-btn mini-icon" title="收起侧边栏 (Ctrl+Shift+B)">✕</button>
+        </div>
+      </div>
+      <div id="aux-viewports" class="aux-viewports"></div>
+    </section>
+  </div>
+
+  <!-- ================= 全局搜索与命令面板 (Ctrl+K) ================= -->
+  <div id="palette-modal" class="modal-overlay hidden">
+    <div class="modal-card palette-card">
+      <input type="search" id="palette-input" class="input-control full-width" placeholder="搜索历史对话、工作区文件或快捷操作指令…" />
+      <div id="palette-results" class="palette-results"></div>
+    </div>
+  </div>
+
+  <!-- ================= 新建项目弹窗 ================= -->
+  <div id="project-modal" class="modal-overlay hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>新建或导入服务器项目</h3>
+        <button class="icon-btn modal-close" data-close="project-modal">✕</button>
+      </div>
+      <form id="project-form">
+        <label>项目名称</label>
+        <input type="text" id="proj-name-input" class="input-control full-width" placeholder="例如：backend-api" required />
+        <label>服务器目录路径（留空则在默认 projects 目录下自动创建）</label>
+        <input type="text" id="proj-path-input" class="input-control full-width" placeholder="例如：/home/agyweb/projects/backend-api" />
+        <label>项目备注（可选）</label>
+        <input type="text" id="proj-desc-input" class="input-control full-width" placeholder="输入项目说明…" />
+        <div class="modal-actions">
+          <button type="button" class="mini-btn modal-close" data-close="project-modal">取消</button>
+          <button type="submit" class="primary-btn">创建项目</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ================= 新建定时任务弹窗 ================= -->
+  <div id="schedule-modal" class="modal-overlay hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>⏰ 新建定时自动化任务</h3>
+        <button class="icon-btn modal-close" data-close="schedule-modal">✕</button>
+      </div>
+      <form id="schedule-form">
+        <label>任务名称</label>
+        <input type="text" id="sched-name-input" class="input-control full-width" placeholder="例如：每小时单元测试回归检查" required />
+        <label>所属项目工作区</label>
+        <select id="sched-project-select" class="select-control full-width"></select>
+        <label>运行间隔（分钟）</label>
+        <input type="number" id="sched-interval-input" class="input-control full-width" value="60" min="1" required />
+        <label>Agent 执行指令 (Prompt)</label>
+        <textarea id="sched-prompt-input" class="input-control full-width" rows="3" placeholder="运行测试套件并汇总失败原因…" required></textarea>
+        <div class="modal-actions">
+          <button type="button" class="mini-btn modal-close" data-close="schedule-modal">取消</button>
+          <button type="submit" class="primary-btn">创建任务</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ================= 双层级系统与项目设置弹窗 (Ctrl+,) ================= -->
+  <div id="settings-modal" class="modal-overlay hidden">
+    <div class="modal-card settings-dialog">
+      <div class="modal-header">
+        <h3>⚙️ 反重力设置中心</h3>
+        <button class="icon-btn modal-close" data-close="settings-modal">✕</button>
+      </div>
+
+      <div class="settings-split">
+        <nav class="settings-nav">
+          <div class="settings-nav-group">全局设置</div>
+          <button class="settings-tab-btn active" data-stab="general">通用与界面模式</button>
+          <button class="settings-tab-btn" data-stab="permissions">权限预设与沙盒</button>
+          <button class="settings-tab-btn" data-stab="account">引擎授权与安全</button>
+          <div class="settings-nav-group">项目作用域</div>
+          <button class="settings-tab-btn" data-stab="project">项目独立设置</button>
+          <div class="settings-nav-group">辅助信息</div>
+          <button class="settings-tab-btn" data-stab="shortcuts">键盘快捷键</button>
+        </nav>
+
+        <div class="settings-pane">
+          <!-- Tab 1: 通用与界面布局 -->
+          <div id="stab-general" class="stab-content">
+            <h4>界面布局模式</h4>
+            <p class="hint-text">即时切换工作台界面显示密度，不影响底层模型、工具或扩展能力。</p>
+            <div class="layout-cards">
+              <label class="layout-choice-card">
+                <input type="radio" name="iface_layout" value="software-engineering" checked />
+                <div>
+                  <strong>软件工程模式 (Software Engineering)</strong>
+                  <span>完整工程研发视图：显示代码变更审查、集成多标签终端、工具步骤详情与全量定制化列表。</span>
+                </div>
+              </label>
+              <label class="layout-choice-card">
+                <input type="radio" name="iface_layout" value="knowledge-work" />
+                <div>
+                  <strong>知识协作模式 (Knowledge Work)</strong>
+                  <span>精简专注视图：自动隐藏终端与 Git/Diff 控件，聚焦对话问答、文档与生成产物预览。</span>
+                </div>
+              </label>
+            </div>
+
+            <div class="settings-field-row">
+              <div>
+                <strong>运行中消息排队策略</strong>
+                <p class="hint-text">当 Agent 正在输出时再次发送新消息的处理方式</p>
+              </div>
+              <select id="set-queued-mode" class="select-control">
+                <option value="queue">排队等待 (当前轮结束后自动发送)</option>
+                <option value="send-immediately">立即发送 (中断当前轮并立刻提交)</option>
+              </select>
+            </div>
+
+            <div class="settings-field-row se-only">
+              <div>
+                <strong>对话步骤详细度</strong>
+                <p class="hint-text">控制对话流中思考过程与工具调用步骤的展开级别</p>
+              </div>
+              <select id="set-verbosity" class="select-control">
+                <option value="high">详细 (默认展开思考与步骤输出)</option>
+                <option value="medium">适中 (折叠为已执行耗时摘要组)</option>
+                <option value="low">精简 (仅显示最终回复与 Token 用量)</option>
+              </select>
+            </div>
+
+            <div class="row-end">
+              <button type="button" id="save-general-settings-btn" class="primary-btn">保存通用设置</button>
+            </div>
+          </div>
+
+          <!-- Tab 2: 全局权限预设与沙盒 -->
+          <div id="stab-permissions" class="stab-content hidden">
+            <h4>全局权限预设</h4>
+            <p class="hint-text">集中控制命令与工具安全边界，保存后自动同步写入 <code>~/.gemini/antigravity-cli/settings.json</code>。</p>
+            <select id="set-global-preset" class="select-control full-width">
+              <option value="request-review">🔒 逐项审批 (Request Review) — 所有终端命令均需确认</option>
+              <option value="default">🛡️ 默认沙盒 (Default) — 沙盒内免确认，沙盒外操作需确认</option>
+              <option value="auto">⚡ 智能自动 (Auto) — 自动放行工作区编辑与安全可逆命令</option>
+              <option value="turbo">🚀 全速免审 (Turbo) — 无限制自动执行全部命令与工具</option>
+            </select>
+
+            <div class="settings-field-row">
+              <div>
+                <strong>启用终端隔离沙盒</strong>
+                <p class="hint-text">将 Agent 执行的命令行限制在系统级安全容器边界内</p>
+              </div>
+              <input type="checkbox" id="set-sandbox-toggle" checked />
+            </div>
+
+            <div class="settings-field-row">
+              <div>
+                <strong>工作区目录外文件访问策略</strong>
+                <p class="hint-text">控制 Agent 是否允许读写当前项目文件夹以外的路径</p>
+              </div>
+              <select id="set-nonws-select" class="select-control">
+                <option value="deny">始终禁止</option>
+                <option value="ask">每次询问</option>
+                <option value="allow">始终允许</option>
+              </select>
+            </div>
+
+            <label>自动允许规则 Allow Rules（每行一条，如 <code>command(git status)</code>）</label>
+            <textarea id="set-rules-allow" class="input-control full-width mono-sm" rows="2"></textarea>
+            <label>需确认规则 Ask Rules（每行一条，如 <code>command(git push)</code>）</label>
+            <textarea id="set-rules-ask" class="input-control full-width mono-sm" rows="2"></textarea>
+            <label>强制拦截规则 Deny Rules（优先级最高，如 <code>write_file(.env)</code>）</label>
+            <textarea id="set-rules-deny" class="input-control full-width mono-sm" rows="2"></textarea>
+
+            <div class="row-end">
+              <button type="button" id="save-perm-settings-btn" class="primary-btn">保存权限与沙盒策略</button>
+            </div>
+          </div>
+
+          <!-- Tab 3: 引擎授权与访问密码 -->
+          <div id="stab-account" class="stab-content hidden">
+            <h4>反重力引擎授权方式</h4>
+            <p class="hint-text" id="settings-runtime-summary"></p>
+            <label>鉴权模式</label>
+            <select id="auth-mode-select" class="select-control full-width">
+              <option value="oauth">Google 账号 OAuth 登录（推荐 · 支持一键可视化绑定）</option>
+              <option value="api_key">Gemini API Key 免交互模式（适合无头服务器密钥直连）</option>
+            </select>
+
+            <!-- Google 账号一键可视化绑定向导 -->
+            <div id="oauth-wizard-box" class="oauth-wizard-box">
+              <div class="oauth-wiz-hdr">
+                <div>
+                  <strong>🔗 Google 账号一键可视化绑定向导</strong>
+                  <p class="hint-text" style="margin:2px 0 0;">无需手动操作命令行：点击获取授权链接 → 在当前浏览器登录 Google → 粘回授权码（或跳转后的 <code>localhost</code> 网址）即可永久绑定。</p>
+                </div>
+                <button type="button" id="oauth-start-btn" class="primary-btn">🚀 获取 Google 登录链接</button>
+              </div>
+
+              <div id="oauth-step-panel" class="oauth-step-panel hidden">
+                <div id="oauth-status-msg" class="oauth-status-msg"></div>
+
+                <div id="oauth-url-card" class="oauth-url-card hidden">
+                  <a id="oauth-open-link" href="#" target="_blank" rel="noopener noreferrer" class="primary-btn" style="text-decoration:none;display:inline-block;">🌐 点击打开 Google 授权页面</a>
+                  <button type="button" id="oauth-copy-link-btn" class="mini-btn">📋 复制授权网址</button>
+                </div>
+
+                <div id="oauth-code-row" class="oauth-code-row">
+                  <input type="text" id="oauth-code-input" class="input-control" style="flex:1;" placeholder="粘贴 Google 返回的授权码，或完整的 http://localhost:... 回调网址" />
+                  <button type="button" id="oauth-submit-btn" class="primary-btn">✅ 提交绑定</button>
+                  <button type="button" id="oauth-enter-btn" class="mini-btn" title="若底层 CLI 提示按回车选择默认项，可点此发送回车">⏎ 发送回车</button>
+                </div>
+
+                <details class="oauth-log-details">
+                  <summary>查看底层 CLI 实时授权输出</summary>
+                  <pre id="oauth-log-pre" class="step-out-pre"></pre>
+                </details>
+              </div>
+            </div>
+
+            <div id="apikey-fields" class="hidden">
+              <label>GEMINI_API_KEY</label>
+              <input type="password" id="gemini-key-input" class="input-control full-width" placeholder="粘贴 AI Studio 生成的密钥…" />
+              <label>自定义接口地址 GOOGLE_GEMINI_BASE_URL（可选）</label>
+              <input type="text" id="gemini-baseurl-input" class="input-control full-width" placeholder="默认留空即可" />
+              <div class="row-end">
+                <button type="button" id="save-creds-btn" class="primary-btn">保存 API Key 配置</button>
+              </div>
+            </div>
+
+            <hr class="divider" />
+            <h4>网页登录密码与公网域名穿透</h4>
+            <label>当前网页登录密码</label>
+            <input type="password" id="cur-pw-input" class="input-control full-width" />
+            <label>新密码（至少 6 位，修改后其他已登录设备自动下线）</label>
+            <input type="password" id="new-pw-input" class="input-control full-width" />
+            <div class="row-end">
+              <button type="button" id="change-pw-btn" class="primary-btn">更新登录密码</button>
+            </div>
+            <p class="hint-text">Linux 服务器绑定 Cloudflare HTTPS 域名命令：<code>sudo agyweb domain</code></p>
+          </div>
+
+          <!-- Tab 4: 项目独立设置 -->
+          <div id="stab-project" class="stab-content hidden">
+            <h4>项目级独立覆盖配置</h4>
+            <label>选择要配置的项目</label>
+            <select id="set-proj-selector" class="select-control full-width"></select>
+            <label>项目本地目录路径</label>
+            <input type="text" id="set-proj-path" class="input-control full-width mono-sm" readonly />
+            <label>项目权限预设（可覆盖全局设置）</label>
+            <select id="set-proj-preset" class="select-control full-width">
+              <option value="inherit">使用全局设置 (跟随上级)</option>
+              <option value="request-review">🔒 逐项审批</option>
+              <option value="default">🛡️ 默认沙盒</option>
+              <option value="auto">⚡ 智能自动</option>
+              <option value="turbo">🚀 全速免审</option>
+            </select>
+            <label>项目终端沙盒覆盖</label>
+            <select id="set-proj-sandbox" class="select-control full-width">
+              <option value="inherit">跟随全局设置</option>
+              <option value="on">强制开启</option>
+              <option value="off">强制关闭</option>
+            </select>
+            <div class="row-end">
+              <button type="button" id="save-proj-settings-btn" class="primary-btn">保存项目设置</button>
+            </div>
+          </div>
+
+          <!-- Tab 5: 快捷键速查 -->
+          <div id="stab-shortcuts" class="stab-content hidden">
+            <h4>键盘快捷键速查</h4>
+            <table class="shortcuts-table">
+              <tr><td>全局搜索与命令面板</td><td><kbd>Ctrl + K</kbd></td></tr>
+              <tr><td>打开设置中心</td><td><kbd>Ctrl + ,</kbd></td></tr>
+              <tr><td>显示 / 隐藏会话概览面板</td><td><kbd>Ctrl + Alt + O</kbd></td></tr>
+              <tr><td>显示 / 隐藏多标签侧边栏</td><td><kbd>Ctrl + Shift + B</kbd></td></tr>
+              <tr><td>最大化 / 还原侧边栏</td><td><kbd>Ctrl + Shift + M</kbd></td></tr>
+              <tr><td>将选中文本作为引用插入输入框</td><td><kbd>Ctrl + L</kbd></td></tr>
+              <tr><td>关闭当前侧边栏标签页</td><td><kbd>Ctrl + W</kbd></td></tr>
+              <tr><td>恢复最近关闭的侧边栏标签页</td><td><kbd>Ctrl + Shift + T</kbd></td></tr>
+            </table>
+          </div>
+
+          <div id="settings-toast" class="toast-msg hidden"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.min.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

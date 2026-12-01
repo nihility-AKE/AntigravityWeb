@@ -1,0 +1,385 @@
+#!/usr/bin/env bash
+# agyweb — Server management CLI for AntigravityWeb (isolated from ClaudeWeb ports & tunnels)
+set -euo pipefail
+
+APP_DIR="/opt/agyweb"
+DATA_DIR="/var/lib/agyweb"
+APP_USER="agyweb"
+SERVICE_NAME="agyweb"
+CF_SERVICE_NAME="cloudflared-agyweb"
+DOMAIN_STATE_FILE="${DATA_DIR}/domain.json"
+INIT_PW_FILE="${DATA_DIR}/initial_password.txt"
+PORT_FILE="${DATA_DIR}/port"
+
+get_port() {
+  if [[ -f "${PORT_FILE}" ]]; then
+    cat "${PORT_FILE}"
+  else
+    echo "3001"
+  fi
+}
+
+require_root() {
+  if [[ "${EUID}" -ne 0 ]]; then
+    echo "❌ 请使用 root 或 sudo 运行此命令: sudo agyweb $*" >&2
+    exit 1
+  fi
+}
+
+install_cloudflared_if_missing() {
+  if command -v cloudflared >/dev/null 2>&1; then
+    return 0
+  fi
+  echo "📦 正在下载并安装官方 cloudflared 组件..."
+  local arch
+  arch="$(dpkg --print-architecture 2>/dev/null || uname -m)"
+  local deb_arch="amd64"
+  case "${arch}" in
+    amd64|x86_64) deb_arch="amd64" ;;
+    arm64|aarch64) deb_arch="arm64" ;;
+    *)
+      echo "❌ 不支持的 CPU 架构: ${arch}" >&2
+      exit 1
+      ;;
+  esac
+  local tmp_deb="/tmp/cloudflared-linux-${deb_arch}.deb"
+  curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${deb_arch}.deb" -o "${tmp_deb}"
+  dpkg -i "${tmp_deb}" >/dev/null
+  rm -f "${tmp_deb}"
+  echo "✅ cloudflared 安装完成"
+}
+
+write_isolated_cf_service() {
+  local tunnel_token="$1"
+  cat > "/etc/systemd/system/${CF_SERVICE_NAME}.service" <<EOF
+[Unit]
+Description=Cloudflare Tunnel for AntigravityWeb (Isolated)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/cloudflared --no-autoupdate tunnel run --token ${tunnel_token}
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 600 "/etc/systemd/system/${CF_SERVICE_NAME}.service"
+  systemctl daemon-reload
+  systemctl enable --now "${CF_SERVICE_NAME}.service"
+}
+
+cmd_status() {
+  local port
+  port="$(get_port)"
+  echo "=== AntigravityWeb 服务状态 (127.0.0.1:${port}) ==="
+  systemctl status "${SERVICE_NAME}" --no-pager -l || true
+  echo ""
+  if [[ -f "${DOMAIN_STATE_FILE}" ]]; then
+    local host
+    host="$(jq -r '.hostname // "已配置 Tunnel"' "${DOMAIN_STATE_FILE}" 2>/dev/null || echo "已配置")"
+    echo "🌐 公网域名 : https://${host}"
+    systemctl is-active --quiet "${CF_SERVICE_NAME}" && echo "🚇 Cloudflare Tunnel (${CF_SERVICE_NAME}) : 运行中" || echo "🚇 Cloudflare Tunnel (${CF_SERVICE_NAME}) : 未运行"
+  else
+    echo "🌐 公网域名 : 未配置 (仅监听 127.0.0.1:${port}，可运行 'sudo agyweb domain' 绑定域名)"
+  fi
+}
+
+cmd_logs() {
+  if [[ "${1:-}" == "-f" || "${1:-}" == "--follow" ]]; then
+    journalctl -u "${SERVICE_NAME}" -f
+  else
+    journalctl -u "${SERVICE_NAME}" -n 80 --no-pager
+  fi
+}
+
+cmd_password() {
+  require_root "password $*"
+  if [[ "${1:-}" == "--set" ]]; then
+    local new_pw="${2:-}"
+    if [[ -z "${new_pw}" ]]; then
+      read -r -s -p "请输入新的网页登录密码 (至少 6 位): " new_pw
+      echo ""
+    fi
+    AGYWEB_DATA_DIR="${DATA_DIR}" "${APP_DIR}/.venv/bin/python" "${APP_DIR}/run.py" --set-password "${new_pw}"
+    chown "${APP_USER}:${APP_USER}" "${DATA_DIR}/auth.json"
+    systemctl restart "${SERVICE_NAME}"
+    return 0
+  fi
+
+  if [[ -f "${INIT_PW_FILE}" ]]; then
+    echo "🔐 当前初始登录密码: $(cat "${INIT_PW_FILE}")"
+    echo "💡 如需修改密码并强制所有旧设备下线，请运行: sudo agyweb password --set"
+  else
+    echo "🔐 初始密码已被修改（密码以 PBKDF2-SHA256 不可逆哈希存储）。"
+    echo "💡 如忘记密码，请直接重置: sudo agyweb password --set"
+  fi
+}
+
+cmd_domain() {
+  require_root "domain $*"
+  local sub="${1:-}"
+  local port
+  port="$(get_port)"
+
+  if [[ "${sub}" == "--status" ]]; then
+    if [[ -f "${DOMAIN_STATE_FILE}" ]]; then
+      cat "${DOMAIN_STATE_FILE}" | jq .
+    else
+      echo "尚未配置域名穿透。"
+    fi
+    systemctl status "${CF_SERVICE_NAME}" --no-pager 2>/dev/null || true
+    return 0
+  fi
+
+  if [[ "${sub}" == "--remove" ]]; then
+    echo "🧹 正在停止并移除独立隧道服务 (${CF_SERVICE_NAME})..."
+    systemctl disable --now "${CF_SERVICE_NAME}" 2>/dev/null || true
+    rm -f "/etc/systemd/system/${CF_SERVICE_NAME}.service"
+    systemctl daemon-reload
+    if [[ -f "${DOMAIN_STATE_FILE}" ]]; then
+      local mode
+      mode="$(jq -r '.mode // ""' "${DOMAIN_STATE_FILE}")"
+      if [[ "${mode}" == "api" ]]; then
+        echo "如同时需要清理 Cloudflare 云端 DNS 与 Tunnel 记录，请输入一次性 API Token（直接回车可跳过）："
+        read -r -s -p "Cloudflare API Token (可选): " cf_tok
+        echo ""
+        if [[ -n "${cf_tok}" ]]; then
+          local acct_id zone_id tunnel_id dns_id
+          acct_id="$(jq -r '.account_id' "${DOMAIN_STATE_FILE}")"
+          zone_id="$(jq -r '.zone_id' "${DOMAIN_STATE_FILE}")"
+          tunnel_id="$(jq -r '.tunnel_id' "${DOMAIN_STATE_FILE}")"
+          dns_id="$(jq -r '.dns_record_id' "${DOMAIN_STATE_FILE}")"
+          [[ -n "${dns_id}" && "${dns_id}" != "null" ]] && curl -fsSL -X DELETE "https://api.cloudflare.com/client/v4/zones/${zone_id}/dns_records/${dns_id}" -H "Authorization: Bearer ${cf_tok}" >/dev/null || true
+          [[ -n "${tunnel_id}" && "${tunnel_id}" != "null" ]] && curl -fsSL -X DELETE "https://api.cloudflare.com/client/v4/accounts/${acct_id}/cfd_tunnel/${tunnel_id}" -H "Authorization: Bearer ${cf_tok}" >/dev/null || true
+          echo "✅ 已清理云端 DNS 与 Tunnel 记录。"
+        fi
+      fi
+      rm -f "${DOMAIN_STATE_FILE}"
+    fi
+    echo "✅ 本地域名穿透已移除（不影响机器上其他如 ClaudeWeb 的 cloudflared 服务）。"
+    return 0
+  fi
+
+  install_cloudflared_if_missing
+
+  if [[ "${sub}" == "--token" ]]; then
+    local tunnel_token="${2:-}"
+    if [[ -z "${tunnel_token}" ]]; then
+      echo "用法: sudo agyweb domain --token <CLOUDFLARE_TUNNEL_TOKEN>" >&2
+      exit 1
+    fi
+    write_isolated_cf_service "${tunnel_token}"
+    mkdir -p "${DATA_DIR}"
+    jq -n '{mode:"token", hostname:"(在 Cloudflare Zero Trust 控制台配置)"}' > "${DOMAIN_STATE_FILE}"
+    chmod 600 "${DOMAIN_STATE_FILE}"
+    echo "✅ 独立隧道服务 (${CF_SERVICE_NAME}) 已启动！请确保控制台 Public Hostname 指向 http://127.0.0.1:${port}"
+    return 0
+  fi
+
+  echo "=== 配置 Cloudflare Tunnel 自动 HTTPS 域名访问 (独立服务 ${CF_SERVICE_NAME}，与 ClaudeWeb 互不干扰) ==="
+  echo "准备项：Account ID、Zone ID，以及拥有 [Cloudflare Tunnel: Edit] + [Zone DNS: Edit] 权限的 API Token。"
+  echo "（API Token 仅用于本次创建隧道，不会保存在服务器上！）"
+  echo ""
+
+  read -r -p "1. 请输入完整访问子域名 (例如 agy.example.com): " fqdn
+  read -r -p "2. Cloudflare Account ID: " account_id
+  read -r -p "3. Cloudflare Zone ID: " zone_id
+  read -r -s -p "4. Cloudflare API Token: " api_token
+  echo ""
+
+  if [[ -z "${fqdn}" || -z "${account_id}" || -z "${zone_id}" || -z "${api_token}" ]]; then
+    echo "❌ 参数不完整，已取消。" >&2
+    exit 1
+  fi
+
+  local tunnel_name="agyweb-${fqdn//./-}-$(date +%s)"
+  local tunnel_secret
+  tunnel_secret="$(head -c 32 /dev/urandom | base64)"
+
+  echo "⏳ 正在创建 Cloudflare Tunnel (${tunnel_name})..."
+  local create_resp
+  create_resp="$(curl -sS -X POST "https://api.cloudflare.com/client/v4/accounts/${account_id}/cfd_tunnel" \
+    -H "Authorization: Bearer ${api_token}" \
+    -H "Content-Type: application/json" \
+    --data "$(jq -n --arg name "${tunnel_name}" --arg sec "${tunnel_secret}" '{name:$name, tunnel_secret:$sec, config_src:"cloudflare"}')")"
+
+  if [[ "$(echo "${create_resp}" | jq -r '.success')" != "true" ]]; then
+    echo "❌ 创建 Tunnel 失败: $(echo "${create_resp}" | jq -c '.errors')" >&2
+    exit 1
+  fi
+
+  local tunnel_id tunnel_token
+  tunnel_id="$(echo "${create_resp}" | jq -r '.result.id')"
+  tunnel_token="$(echo "${create_resp}" | jq -r '.result.token')"
+
+  echo "⏳ 正在写入路由规则 (${fqdn} -> http://127.0.0.1:${port})..."
+  local cfg_resp
+  cfg_resp="$(curl -sS -X PUT "https://api.cloudflare.com/client/v4/accounts/${account_id}/cfd_tunnel/${tunnel_id}/configurations" \
+    -H "Authorization: Bearer ${api_token}" \
+    -H "Content-Type: application/json" \
+    --data "$(jq -n --arg host "${fqdn}" --arg svc "http://127.0.0.1:${port}" '{config:{ingress:[{hostname:$host, service:$svc},{service:"http_status:404"}]}}')")"
+
+  if [[ "$(echo "${cfg_resp}" | jq -r '.success')" != "true" ]]; then
+    echo "❌ 配置路由失败: $(echo "${cfg_resp}" | jq -c '.errors')" >&2
+    exit 1
+  fi
+
+  echo "⏳ 正在绑定 CNAME DNS 解析记录..."
+  local dns_resp dns_id
+  dns_resp="$(curl -sS -X POST "https://api.cloudflare.com/client/v4/zones/${zone_id}/dns_records" \
+    -H "Authorization: Bearer ${api_token}" \
+    -H "Content-Type: application/json" \
+    --data "$(jq -n --arg name "${fqdn}" --arg target "${tunnel_id}.cfargotunnel.com" '{type:"CNAME", name:$name, content:$target, proxied:true, ttl:1}')")"
+
+  if [[ "$(echo "${dns_resp}" | jq -r '.success')" != "true" ]]; then
+    echo "❌ 创建 DNS 记录失败: $(echo "${dns_resp}" | jq -c '.errors')" >&2
+    exit 1
+  fi
+  dns_id="$(echo "${dns_resp}" | jq -r '.result.id')"
+
+  echo "⏳ 正在启动独立守护进程 (${CF_SERVICE_NAME})..."
+  write_isolated_cf_service "${tunnel_token}"
+
+  mkdir -p "${DATA_DIR}"
+  jq -n \
+    --arg host "${fqdn}" \
+    --arg acct "${account_id}" \
+    --arg zone "${zone_id}" \
+    --arg tid "${tunnel_id}" \
+    --arg did "${dns_id}" \
+    '{mode:"api", hostname:$host, account_id:$acct, zone_id:$zone, tunnel_id:$tid, dns_record_id:$did}' > "${DOMAIN_STATE_FILE}"
+  chmod 600 "${DOMAIN_STATE_FILE}"
+
+  unset api_token
+  echo "=============================================================="
+  echo "✅ 域名配置成功！现在可在手机、平板或任何电脑打开浏览器访问："
+  echo "   👉 https://${fqdn}"
+  echo "=============================================================="
+}
+
+cmd_doctor() {
+  local port
+  port="$(get_port)"
+  echo "=== AntigravityWeb 环境自检 (Doctor) ==="
+  echo -n "1. Web 服务健康检查 (127.0.0.1:${port}): "
+  if curl -fsS "http://127.0.0.1:${port}/api/health" >/dev/null 2>&1; then
+    echo "✅ 正常"
+  else
+    echo "❌ 无法连接 (请检查 sudo agyweb logs)"
+  fi
+
+  echo -n "2. Antigravity CLI (agy): "
+  if su - "${APP_USER}" -c 'export PATH="$HOME/.local/bin:$PATH"; command -v agy' >/dev/null 2>&1; then
+    echo "✅ 已安装 ($(su - "${APP_USER}" -c 'export PATH="$HOME/.local/bin:$PATH"; command -v agy'))"
+  else
+    echo "⚠️ 未安装 (可执行: su - ${APP_USER} -c 'curl -fsSL https://antigravity.google/cli/install.sh | bash')"
+  fi
+
+  echo -n "3. 内存与磁盘空间: "
+  free -m | awk 'NR==2 {printf "内存已用 %s/%sMB | ", $3, $2}'
+  df -h / | awk 'NR==2 {print "磁盘剩余 " $4 " (" $5 " 已用)"}'
+}
+
+cmd_uninstall() {
+  require_root "uninstall $*"
+  local del_proj="false"
+  local auto_yes="false"
+  for arg in "$@"; do
+    case "${arg}" in
+      --delete-projects) del_proj="true" ;;
+      -y|--yes)          auto_yes="true" ;;
+    esac
+  done
+
+  if [[ "${auto_yes}" != "true" ]]; then
+    if [[ -f "${DOMAIN_STATE_FILE}" ]]; then
+      read -r -p "🌐 检测到已绑定 Cloudflare 域名，是否先一并清理云端 DNS 与 Tunnel 记录？[y/N]: " cf_ans
+      if [[ "${cf_ans,,}" == "y" ]]; then
+        cmd_domain --remove || true
+      fi
+    fi
+    read -r -p "⚠️ 确认彻底卸载 AntigravityWeb 吗？[y/N]: " ans
+    [[ "${ans,,}" != "y" ]] && exit 0
+  fi
+
+  echo "⏳ [1/4] 停止并移除 systemd 服务 (不影响机器上其他服务如 ClaudeWeb)..."
+  systemctl disable --now "${SERVICE_NAME}" 2>/dev/null || true
+  systemctl disable --now "${CF_SERVICE_NAME}" 2>/dev/null || true
+  rm -f "/etc/systemd/system/${SERVICE_NAME}.service" "/etc/systemd/system/${CF_SERVICE_NAME}.service"
+  systemctl daemon-reload
+  pkill -u "${APP_USER}" 2>/dev/null || true
+
+  echo "⏳ [2/4] 检查并清理专属虚拟内存 (/swapfile_agyweb)..."
+  if [[ -f /swapfile_agyweb ]]; then
+    swapoff /swapfile_agyweb 2>/dev/null || true
+    sed -i '\|/swapfile_agyweb|d' /etc/fstab 2>/dev/null || true
+    rm -f /swapfile_agyweb
+    echo "   ✅ 已移除 /swapfile_agyweb"
+  fi
+
+  echo "⏳ [3/4] 清理应用目录、数据库与日志 (/opt/agyweb, /var/lib/agyweb, /var/log/agyweb)..."
+  rm -rf "${APP_DIR}" "${DATA_DIR}" /var/log/agyweb
+
+  echo "⏳ [4/4] 清理运行账户缓存与 agy CLI..."
+  if [[ "${del_proj}" == "true" ]]; then
+    userdel -r "${APP_USER}" 2>/dev/null || rm -rf "/home/${APP_USER}"
+    echo "🗑️ 已彻底移除应用、账号凭证及 /home/${APP_USER}/projects 全部项目文件。"
+  else
+    rm -rf "/home/${APP_USER}/.local" "/home/${APP_USER}/.gemini" "/home/${APP_USER}/.cache" 2>/dev/null || true
+    echo "✅ 已彻底卸载应用、日志与 agy 授权缓存，并安全保留了 /home/${APP_USER}/projects 代码目录。"
+    echo "   (如需连同代码目录和 ${APP_USER} 系统用户一起删除，可执行: sudo userdel -r ${APP_USER})"
+  fi
+
+  rm -f /usr/local/bin/agyweb
+  echo "🎉 AntigravityWeb 一键卸载完成！"
+}
+
+cmd_update() {
+  require_root "update"
+  local repo_url="${AGYWEB_REPO_URL:-https://github.com/nihility-AKE/AntigravityWeb.git}"
+  echo "⏳ 正在从 ${repo_url} 拉取最新版本..."
+  rm -rf /tmp/agyweb_update
+  git clone --depth 1 "${repo_url}" /tmp/agyweb_update
+  cp -r /tmp/agyweb_update/app /tmp/agyweb_update/scripts /tmp/agyweb_update/run.py /tmp/agyweb_update/requirements.txt "${APP_DIR}/"
+  [[ -f /tmp/agyweb_update/uninstall.sh ]] && cp /tmp/agyweb_update/uninstall.sh "${APP_DIR}/"
+  rm -rf /tmp/agyweb_update
+  chown -R "${APP_USER}:${APP_USER}" "${APP_DIR}"
+  su - "${APP_USER}" -c "'${APP_DIR}/.venv/bin/pip' install -r '${APP_DIR}/requirements.txt' -q --no-cache-dir"
+  cp "${APP_DIR}/scripts/agyweb" /usr/local/bin/agyweb
+  chmod 755 /usr/local/bin/agyweb
+  systemctl restart "${SERVICE_NAME}"
+  echo "✅ AntigravityWeb 已更新至最新版本并重启完成！"
+}
+
+case "${1:-help}" in
+  status)    cmd_status ;;
+  logs)      shift; cmd_logs "$@" ;;
+  password)  shift; cmd_password "$@" ;;
+  domain)    shift; cmd_domain "$@" ;;
+  doctor)    cmd_doctor ;;
+  update)    cmd_update ;;
+  restart)   require_root "restart"; systemctl restart "${SERVICE_NAME}"; echo "✅ 已重启" ;;
+  stop)      require_root "stop"; systemctl stop "${SERVICE_NAME}"; echo "⏹️ 已停止" ;;
+  start)     require_root "start"; systemctl start "${SERVICE_NAME}"; echo "▶️ 已启动" ;;
+  uninstall) shift; cmd_uninstall "$@" ;;
+  *)
+    cat <<EOF
+AntigravityWeb 管理工具 (agyweb)
+
+用法:
+  sudo agyweb status                     查看服务与域名状态
+  sudo agyweb logs [-f]                  查看运行日志
+  sudo agyweb password [--set 新密码]    查看初始密码或重置网页登录密码
+  sudo agyweb domain                     交互式配置 Cloudflare Tunnel HTTPS 域名
+  sudo agyweb domain --token <TOKEN>     使用现成 Tunnel Token 绑定域名
+  sudo agyweb domain --status|--remove   查看或移除 Cloudflare 域名隧道
+  sudo agyweb doctor                     检查服务、agy CLI、内存与磁盘健康度
+  sudo agyweb update                     从 GitHub 拉取最新版本并无缝更新
+  sudo agyweb restart|start|stop         管理后台服务
+  sudo agyweb uninstall [-y] [--delete-projects]  一键彻底卸载 AntigravityWeb
+EOF
+    ;;
+esac

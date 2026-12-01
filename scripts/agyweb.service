@@ -1,0 +1,24 @@
+[Unit]
+Description=AntigravityWeb — Self-Hosted Web Workbench for Google Antigravity
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agyweb
+Group=agyweb
+WorkingDirectory=/opt/agyweb
+Environment="AGYWEB_SYSTEM_INSTALL=1"
+Environment="AGYWEB_HOST=127.0.0.1"
+Environment="AGYWEB_PORT=3001"
+Environment="AGYWEB_DATA_DIR=/var/lib/agyweb"
+Environment="AGYWEB_PROJECTS_ROOT=/home/agyweb/projects"
+Environment="PATH=/home/agyweb/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+ExecStart=/opt/agyweb/.venv/bin/python /opt/agyweb/run.py --host 127.0.0.1 --port 3001
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
