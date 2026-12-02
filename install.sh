@@ -72,6 +72,7 @@ if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
 fi
 if [[ -n "${SCRIPT_SOURCE_DIR}" && -f "${SCRIPT_SOURCE_DIR}/run.py" && -d "${SCRIPT_SOURCE_DIR}/app" ]]; then
   cp -r "${SCRIPT_SOURCE_DIR}/app" "${SCRIPT_SOURCE_DIR}/scripts" "${SCRIPT_SOURCE_DIR}/run.py" "${SCRIPT_SOURCE_DIR}/requirements.txt" "${APP_DIR}/"
+  [[ -f "${SCRIPT_SOURCE_DIR}/local_bridge.py" ]] && cp "${SCRIPT_SOURCE_DIR}/local_bridge.py" "${APP_DIR}/"
   [[ -f "${SCRIPT_SOURCE_DIR}/uninstall.sh" ]] && cp "${SCRIPT_SOURCE_DIR}/uninstall.sh" "${APP_DIR}/"
 elif [[ -n "${REPO_URL}" ]]; then
   rm -rf "${APP_DIR}/repo_tmp"

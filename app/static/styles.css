@@ -371,19 +371,26 @@ input:focus, select:focus, textarea:focus {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 0.74rem;
+  font-size: 0.73rem;
   padding: 4px 9px;
   border-radius: 999px;
   background: var(--bg-surface);
   border: 1px solid var(--border);
   cursor: pointer;
-  max-width: 138px;
+  max-width: 172px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  transition: border-color 0.15s ease, background 0.15s ease;
 }
-.status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--warning); flex-shrink: 0; }
-.status-dot.ready { background: var(--success); }
+.engine-badge:hover { border-color: var(--accent); }
+.engine-badge.state-ok { border-color: rgba(16, 185, 129, 0.45); background: rgba(16, 185, 129, 0.08); }
+.engine-badge.state-warn { border-color: rgba(245, 158, 11, 0.55); background: rgba(245, 158, 11, 0.11); color: #fcd34d; }
+.engine-badge.state-off { border-color: var(--border); color: var(--text-muted); }
+.status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warning); flex-shrink: 0; display: inline-block; }
+.status-dot.ready { background: var(--success); box-shadow: 0 0 6px rgba(16, 185, 129, 0.65); }
+.status-dot.warn { background: var(--warning); box-shadow: 0 0 6px rgba(245, 158, 11, 0.65); }
+.status-dot.off { background: #64748b; }
 .bottom-icons { display: flex; gap: 4px; }
 
 /* ---- 2. Center Surface ---- */
@@ -1149,6 +1156,118 @@ input:focus, select:focus, textarea:focus {
   font-size: 0.76rem;
   color: var(--text-muted);
   cursor: pointer;
+}
+
+/* ---- Quota Monitor, Account Card & Local PC Bridge ---- */
+.account-live-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  background: var(--bg-app);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 11px 13px;
+  margin-bottom: 10px;
+}
+.account-live-card.ok { border-color: rgba(16, 185, 129, 0.45); }
+.account-live-card.warn { border-color: rgba(245, 158, 11, 0.55); }
+.account-live-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+
+.quota-dialog { max-width: 540px; }
+.bridge-dialog { max-width: 600px; }
+
+.quota-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 13px;
+  border-radius: 10px;
+  background: var(--bg-app);
+  border: 1px solid var(--border);
+  margin-bottom: 12px;
+  font-size: 0.84rem;
+}
+.quota-cards-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.quota-group-card {
+  background: var(--bg-app);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 11px 14px;
+}
+.quota-group-title {
+  font-size: 0.85rem;
+  font-weight: 700;
+  margin-bottom: 8px;
+}
+.quota-row {
+  margin-bottom: 9px;
+}
+.quota-row:last-child { margin-bottom: 0; }
+.quota-row-hdr {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 0.79rem;
+  margin-bottom: 4px;
+}
+.quota-pct { font-weight: 700; font-family: ui-monospace, monospace; }
+.quota-pct.high { color: var(--success); }
+.quota-pct.mid { color: var(--warning); }
+.quota-pct.low { color: var(--danger); }
+.quota-bar-track {
+  height: 8px;
+  width: 100%;
+  background: var(--bg-elevated);
+  border-radius: 999px;
+  overflow: hidden;
+}
+.quota-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.3s ease;
+}
+.quota-bar-fill.high { background: linear-gradient(90deg, #10b981, #34d399); }
+.quota-bar-fill.mid { background: linear-gradient(90deg, #f59e0b, #fbbf24); }
+.quota-bar-fill.low { background: linear-gradient(90deg, #ef4444, #f87171); }
+.quota-reset-note {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  margin-top: 3px;
+}
+.quota-footer-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  font-size: 0.76rem;
+  color: var(--text-muted);
+}
+
+.bridge-feature-list {
+  margin: 6px 0 12px;
+  padding-left: 18px;
+  font-size: 0.81rem;
+  color: var(--text-main);
+  line-height: 1.55;
+}
+.code-copy-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: #070a12;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 9px 11px;
 }
 
 .mobile-only { display: none; }

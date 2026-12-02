@@ -344,6 +344,7 @@ cmd_update() {
   rm -rf /tmp/agyweb_update
   git clone --depth 1 "${repo_url}" /tmp/agyweb_update
   cp -r /tmp/agyweb_update/app /tmp/agyweb_update/scripts /tmp/agyweb_update/run.py /tmp/agyweb_update/requirements.txt "${APP_DIR}/"
+  [[ -f /tmp/agyweb_update/local_bridge.py ]] && cp /tmp/agyweb_update/local_bridge.py "${APP_DIR}/"
   [[ -f /tmp/agyweb_update/uninstall.sh ]] && cp /tmp/agyweb_update/uninstall.sh "${APP_DIR}/"
   rm -rf /tmp/agyweb_update
   chown -R "${APP_USER}:${APP_USER}" "${APP_DIR}"

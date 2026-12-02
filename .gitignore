@@ -3,6 +3,7 @@ __pycache__/
 .venv/
 venv/
 .env
+.local_bridge.json
 .agyweb-data/
 projects/
 *.log

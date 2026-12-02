@@ -674,3 +674,68 @@ class Database:
         with self._lock, self._connect() as conn:
             cur = conn.execute("DELETE FROM schedules WHERE id = ?", (schedule_id,))
             return cur.rowcount > 0
+
+    # ---- Desktop Conversation Sync ----
+    def upsert_desktop_conversations(self, device_name: str, items: List[Dict[str, Any]]) -> Dict[str, int]:
+        """Incrementally import/update conversations synced from user's local Antigravity desktop client."""
+        sync_dir = (self.default_projects_root / "pc-desktop-sync").resolve()
+        sync_dir.mkdir(parents=True, exist_ok=True)
+        proj = self.create_project(
+            name=f"💻 本地电脑同步 ({device_name})",
+            path_str=str(sync_dir),
+            description="从本地电脑桌面端自动增量同步的历史对话（可直接在此续聊）",
+        )
+        proj_id = proj["id"]
+        imported_convs = 0
+        imported_msgs = 0
+
+        with self._lock, self._connect() as conn:
+            for conv_item in items:
+                ext_id = str(conv_item.get("id") or "").strip()
+                if not ext_id:
+                    continue
+                cid = f"pcsync-{ext_id}"
+                title = (conv_item.get("title") or "桌面同步对话").strip()[:80]
+                updated_at = conv_item.get("updated_at") or _now_iso()
+                created_at = conv_item.get("created_at") or updated_at
+                msgs = conv_item.get("messages") or []
+
+                existing = conn.execute("SELECT id FROM conversations WHERE id = ?", (cid,)).fetchone()
+                if not existing:
+                    conn.execute(
+                        """
+                        INSERT INTO conversations
+                        (id, project_id, agy_conversation_id, title, model, effort, permission_mode, pinned, archived, total_tokens, uploads_json, created_at, updated_at)
+                        VALUES (?, ?, '', ?, '', '', 'inherit', 0, 0, 0, '[]', ?, ?)
+                        """,
+                        (cid, proj_id, title, created_at, updated_at),
+                    )
+                    imported_convs += 1
+                else:
+                    conn.execute(
+                        "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
+                        (title, updated_at, cid),
+                    )
+
+                for idx, m in enumerate(msgs):
+                    mid = f"{cid}-m-{m.get('step_index', idx)}"
+                    m_exists = conn.execute("SELECT id FROM messages WHERE id = ?", (mid,)).fetchone()
+                    if not m_exists:
+                        conn.execute(
+                            """
+                            INSERT INTO messages
+                            (id, conversation_id, role, content, chips_json, thoughts_json, steps_json, usage_json, duration_seconds, status, created_at)
+                            VALUES (?, ?, ?, ?, '[]', ?, '[]', '{}', 0, 'done', ?)
+                            """,
+                            (
+                                mid,
+                                cid,
+                                m.get("role", "user"),
+                                m.get("content", ""),
+                                json.dumps([m["thinking"]] if m.get("thinking") else [], ensure_ascii=False),
+                                m.get("created_at") or updated_at,
+                            ),
+                        )
+                        imported_msgs += 1
+
+        return {"conversations_added": imported_convs, "messages_added": imported_msgs}

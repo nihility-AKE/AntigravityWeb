@@ -42,13 +42,15 @@ from .files_git import (
     write_text_file,
 )
 from .oauth_wizard import OAuthWizardManager
+from .local_bridge_server import LocalBridgeManager
 from .terminal_ws import handle_terminal_websocket
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 db = Database(CONFIG.db_path, CONFIG.projects_root)
 auth = AuthManager(CONFIG)
-engine = AgentEngine(CONFIG, db)
+bridge_mgr = LocalBridgeManager()
+engine = AgentEngine(CONFIG, db, bridge=bridge_mgr)
 oauth_wizard = OAuthWizardManager(CONFIG)
 
 
@@ -254,16 +256,38 @@ async def update_password(
 
 # ---- System, Global Settings, Customizations & Mentions ----
 @app.get("/api/system/status")
-async def system_status(_session: dict = Depends(auth.require_auth)) -> Dict[str, Any]:
-    models = await engine.list_models()
+async def system_status(
+    refresh_quota: bool = False,
+    _session: dict = Depends(auth.require_auth),
+) -> Dict[str, Any]:
+    models, quota = await asyncio.gather(
+        engine.list_models(),
+        engine.get_quota_and_auth_status(force_refresh=refresh_quota),
+    )
     return {
         "version": __version__,
         "runtime": engine.get_runtime_status(),
+        "quota": quota,
+        "bridge": bridge_mgr.get_status(),
         "models": models,
         "projects_root": str(CONFIG.projects_root),
         "standalone_project": db.get_standalone_project(),
         "settings": db.get_settings(),
     }
+
+
+@app.get("/api/system/quota")
+async def api_system_quota(
+    refresh: bool = True,
+    _session: dict = Depends(auth.require_auth),
+) -> Dict[str, Any]:
+    return await engine.get_quota_and_auth_status(force_refresh=refresh)
+
+
+@app.post("/api/system/oauth/logout")
+async def api_oauth_logout(_session: dict = Depends(auth.require_auth)) -> Dict[str, Any]:
+    quota = await engine.logout_google_account()
+    return {"ok": True, "quota": quota}
 
 
 @app.patch("/api/settings")
@@ -760,6 +784,63 @@ async def api_delete_schedule(
 ) -> Dict[str, Any]:
     db.delete_schedule(schedule_id)
     return {"ok": True}
+
+
+# ---- Local PC Bridge (Reverse WebSocket RPC + MCP Loopback + Desktop Sync) ----
+class BridgeRpcRequest(BaseModel):
+    method: str
+    params: Dict[str, Any] = {}
+
+
+class DesktopSyncPayload(BaseModel):
+    device_name: str = "Windows-PC"
+    conversations: List[Dict[str, Any]] = []
+
+
+@app.websocket("/ws/local-bridge")
+async def ws_local_bridge(websocket: WebSocket) -> None:
+    session = auth.verify_websocket(websocket)
+    if not session:
+        await websocket.close(code=4401)
+        return
+    await bridge_mgr.handle_websocket(websocket)
+
+
+@app.get("/api/bridge/status")
+async def api_bridge_status(_session: dict = Depends(auth.require_auth)) -> Dict[str, Any]:
+    return bridge_mgr.get_status()
+
+
+@app.post("/api/bridge/rpc")
+async def api_bridge_rpc(
+    payload: BridgeRpcRequest,
+    _session: dict = Depends(auth.require_auth),
+) -> Dict[str, Any]:
+    result = await bridge_mgr.call_pc(payload.method, payload.params)
+    return {"ok": True, "result": result}
+
+
+@app.post("/api/internal/bridge-rpc")
+async def api_internal_bridge_rpc(payload: BridgeRpcRequest, request: Request) -> Dict[str, Any]:
+    client_host = request.client.host if request.client else ""
+    if client_host not in ("127.0.0.1", "::1", "localhost", "testclient"):
+        raise HTTPException(status_code=403, detail="Loopback only")
+    if request.headers.get("x-bridge-secret") != bridge_mgr.internal_secret:
+        raise HTTPException(status_code=403, detail="Invalid bridge secret")
+
+    if payload.method == "pc_status":
+        return {"ok": True, "result": bridge_mgr.get_status()}
+    res = await bridge_mgr.call_pc(payload.method, payload.params)
+    return {"ok": True, "result": res}
+
+
+@app.post("/api/sync/desktop-conversations")
+async def api_sync_desktop_conversations(
+    payload: DesktopSyncPayload,
+    _session: dict = Depends(auth.require_auth),
+) -> Dict[str, Any]:
+    stats = db.upsert_desktop_conversations(payload.device_name, payload.conversations)
+    return {"ok": True, **stats}
 
 
 # ---- WebSocket Interactive Terminal ----

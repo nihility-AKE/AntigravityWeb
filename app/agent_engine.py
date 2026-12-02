@@ -5,6 +5,7 @@ import json
 import os
 import re
 import stat
+import sys
 import time
 from pathlib import Path
 from typing import Any, AsyncGenerator, Dict, List
@@ -14,6 +15,7 @@ import httpx
 from .config import AppConfig, discover_agy_binary
 from .database import Database
 from .files_git import write_text_file
+from .local_bridge_server import LocalBridgeManager
 
 DEFAULT_MODELS: List[Dict[str, str]] = [
     {"id": "", "label": "自动选择 (跟随默认模型)"},
@@ -40,14 +42,17 @@ def _chmod_600(path: Path) -> None:
 class AgentEngine:
     """Antigravity 2.0 execution engine: CLI stream-json, Context Chips, Permission Presets, and Scheduler."""
 
-    def __init__(self, config: AppConfig, db: Database) -> None:
+    def __init__(self, config: AppConfig, db: Database, bridge: LocalBridgeManager | None = None) -> None:
         self.config = config
         self.db = db
+        self.bridge = bridge
         self.credentials_path = config.data_dir / "credentials.json"
         self._active_procs: Dict[str, asyncio.subprocess.Process] = {}
         self._abort_flags: Dict[str, bool] = {}
         self._cached_models: List[Dict[str, str]] | None = None
         self._models_cached_at: float = 0.0
+        self._cached_quota: Dict[str, Any] | None = None
+        self._quota_cached_at: float = 0.0
 
     # ---- Credentials & CLI Settings Sync ----
     def get_credentials_config(self) -> Dict[str, Any]:
@@ -103,6 +108,30 @@ class AgentEngine:
             _chmod_600(cli_settings_file)
         except (OSError, json.JSONDecodeError):
             pass
+
+        # Auto-register Local PC Bridge MCP server in ~/.gemini/config/mcp_config.json so `agy` can read/write user's PC!
+        if self.bridge is not None:
+            mcp_dir = Path.home() / ".gemini" / "config"
+            mcp_file = mcp_dir / "mcp_config.json"
+            mcp_script = str((Path(__file__).resolve().parent / "local_pc_mcp.py").resolve())
+            try:
+                mcp_dir.mkdir(parents=True, exist_ok=True)
+                mcp_obj: Dict[str, Any] = {}
+                if mcp_file.is_file():
+                    mcp_obj = json.loads(mcp_file.read_text(encoding="utf-8"))
+                servers = mcp_obj.setdefault("mcpServers", {})
+                servers["local-pc-bridge"] = {
+                    "command": sys.executable,
+                    "args": [mcp_script],
+                    "env": {
+                        "AGYWEB_INTERNAL_URL": f"http://127.0.0.1:{self.config.port}",
+                        "AGYWEB_BRIDGE_SECRET": self.bridge.internal_secret,
+                    },
+                }
+                mcp_file.write_text(json.dumps(mcp_obj, indent=2, ensure_ascii=False), encoding="utf-8")
+                _chmod_600(mcp_file)
+            except (OSError, json.JSONDecodeError):
+                pass
 
     def save_credentials_config(
         self,
@@ -194,17 +223,17 @@ class AgentEngine:
                 stderr=asyncio.subprocess.PIPE,
                 env=self._build_subprocess_env(),
             )
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=8.0)
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=10.0)
             if proc.returncode == 0 and stdout:
-                parsed: List[Dict[str, str]] = [{"id": "", "label": "Auto (Default Model)"}]
+                parsed: List[Dict[str, str]] = [{"id": "", "label": "自动选择 (跟随默认模型)"}]
                 for raw_line in stdout.decode("utf-8", errors="replace").splitlines():
                     line = raw_line.strip()
-                    if not line or line.startswith("---"):
+                    if not line or line.startswith("---") or line.lower().startswith(("available", "fetching")):
                         continue
-                    parts = re.split(r"\s{2,}", line, maxsplit=1)
+                    parts = re.split(r"\t+|\s{2,}", line, maxsplit=1)
                     slug = parts[0].strip()
                     label = parts[1].strip() if len(parts) > 1 else slug
-                    if slug and not slug.lower().startswith("available"):
+                    if slug and " " not in slug:
                         parsed.append({"id": slug, "label": label})
                 if len(parsed) > 1:
                     self._cached_models = parsed
@@ -214,6 +243,169 @@ class AgentEngine:
             pass
 
         return DEFAULT_MODELS
+
+    async def get_quota_and_auth_status(self, force_refresh: bool = False) -> Dict[str, Any]:
+        """Probe real Google sign-in state and parse live model quota percentages via `agy -p /usage` & `/credits`."""
+        now = time.time()
+        if not force_refresh and self._cached_quota and (now - self._quota_cached_at < 60):
+            return self._cached_quota
+
+        creds = self.get_credentials_config()
+        agy_bin = discover_agy_binary()
+
+        if creds.get("auth_mode") == "api_key" and creds.get("gemini_api_key"):
+            res = {
+                "account_state": "api_key",
+                "signed_in": True,
+                "badge_text": "✅ API Key 已启用",
+                "quotas": [],
+                "credits_remaining": None,
+                "primary_percent": None,
+                "checked_at": time.strftime("%H:%M:%S"),
+            }
+            self._cached_quota = res
+            self._quota_cached_at = now
+            return res
+
+        if not agy_bin:
+            res = {
+                "account_state": "cli_missing",
+                "signed_in": False,
+                "badge_text": "⚪ 未安装 agy CLI",
+                "quotas": [],
+                "credits_remaining": None,
+                "primary_percent": None,
+                "checked_at": time.strftime("%H:%M:%S"),
+            }
+            self._cached_quota = res
+            self._quota_cached_at = now
+            return res
+
+        try:
+            u_proc = await asyncio.create_subprocess_exec(
+                agy_bin,
+                "-p",
+                "/usage",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=self._build_subprocess_env(),
+            )
+            c_proc = await asyncio.create_subprocess_exec(
+                agy_bin,
+                "-p",
+                "/credits",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=self._build_subprocess_env(),
+            )
+            (u_out, u_err), (c_out, _) = await asyncio.wait_for(
+                asyncio.gather(u_proc.communicate(), c_proc.communicate()),
+                timeout=12.0,
+            )
+            u_text = u_out.decode("utf-8", errors="replace").strip()
+            err_text = u_err.decode("utf-8", errors="replace").strip()
+            combined_low = (u_text + "\n" + err_text).lower()
+
+            if u_proc.returncode != 0 or any(
+                kw in combined_low for kw in ("authentication required", "not signed in", "please sign in", "unauthenticated")
+            ):
+                res = {
+                    "account_state": "signed_out",
+                    "signed_in": False,
+                    "badge_text": "⚠️ Google 账号未登录 (点此绑定)",
+                    "quotas": [],
+                    "credits_remaining": None,
+                    "primary_percent": None,
+                    "checked_at": time.strftime("%H:%M:%S"),
+                }
+                self._cached_quota = res
+                self._quota_cached_at = now
+                return res
+
+            group_zh = {
+                "Gemini Models": "Gemini 系列模型",
+                "Claude and GPT models": "Claude & GPT 模型",
+            }
+            win_zh = {
+                "Five Hour Limit Remaining": "5 小时窗口剩余",
+                "Weekly Limit Remaining": "本周总额度剩余",
+            }
+            quotas: List[Dict[str, Any]] = []
+            primary_pct: int | None = None
+
+            for line in u_text.splitlines():
+                cols = [c.strip() for c in line.split("\t") if c.strip()]
+                if len(cols) >= 3 and cols[2].endswith("%"):
+                    raw_grp, raw_win, pct_str = cols[0], cols[1], cols[2]
+                    reset_iso = cols[3] if len(cols) >= 4 and not cols[3].startswith("1970-") else ""
+                    try:
+                        pct_val = int(pct_str.rstrip("%"))
+                    except ValueError:
+                        continue
+                    if "gemini" in raw_grp.lower() and "five hour" in raw_win.lower():
+                        primary_pct = pct_val
+                    quotas.append(
+                        {
+                            "group": group_zh.get(raw_grp, raw_grp),
+                            "window": win_zh.get(raw_win, raw_win),
+                            "percent": pct_val,
+                            "reset_at": reset_iso,
+                        }
+                    )
+
+            credits_rem: int | None = None
+            c_text = c_out.decode("utf-8", errors="replace").strip()
+            for cline in c_text.splitlines():
+                if "remaining credits" in cline.lower():
+                    parts = cline.split("\t")
+                    if len(parts) >= 2 and parts[-1].strip().isdigit():
+                        credits_rem = int(parts[-1].strip())
+
+            if primary_pct is None and quotas:
+                primary_pct = quotas[0]["percent"]
+
+            badge = f"✅ 已登录 · Gemini {primary_pct}%" if primary_pct is not None else "✅ Google 账号已登录"
+            res = {
+                "account_state": "signed_in",
+                "signed_in": True,
+                "badge_text": badge,
+                "quotas": quotas,
+                "credits_remaining": credits_rem,
+                "primary_percent": primary_pct,
+                "checked_at": time.strftime("%H:%M:%S"),
+            }
+            self._cached_quota = res
+            self._quota_cached_at = now
+            return res
+        except Exception:
+            return {
+                "account_state": "signed_out",
+                "signed_in": False,
+                "badge_text": "⚠️ 账号状态待验证 (点此查看)",
+                "quotas": [],
+                "credits_remaining": None,
+                "primary_percent": None,
+                "checked_at": time.strftime("%H:%M:%S"),
+            }
+
+    async def logout_google_account(self) -> Dict[str, Any]:
+        agy_bin = discover_agy_binary()
+        if agy_bin:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    agy_bin,
+                    "-p",
+                    "/logout",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=self._build_subprocess_env(),
+                )
+                await asyncio.wait_for(proc.communicate(), timeout=8.0)
+            except Exception:
+                pass
+        self._cached_quota = None
+        self._cached_models = None
+        return await self.get_quota_and_auth_status(force_refresh=True)
 
     async def abort_conversation(self, conversation_id: str) -> bool:
         self._abort_flags[conversation_id] = True
@@ -362,6 +554,34 @@ class AgentEngine:
         final_status = "done"
 
         full_prompt = self._assemble_prompt_with_chips(prompt, chips_list)
+
+        # If continuing a conversation synced from Desktop (no agy_conversation_id yet, but has prior history), bridge prior context!
+        if existing_msgs and not conv.get("agy_conversation_id"):
+            hist_lines = []
+            for hm in existing_msgs[-8:]:
+                if hm.get("content"):
+                    hist_lines.append(f"[{hm['role'].upper()}]: {hm['content'][:600]}")
+            if hist_lines:
+                full_prompt = (
+                    "<prior_synced_desktop_conversation>\n"
+                    + "\n".join(hist_lines)
+                    + "\n</prior_synced_desktop_conversation>\n\n"
+                    + full_prompt
+                )
+
+        # If user's local PC is online via Local Bridge, inform the agent of available MCP tools & authorized paths!
+        if self.bridge is not None:
+            b_status = self.bridge.get_status()
+            if b_status.get("connected"):
+                dev = b_status["active_device"]
+                dirs_str = ", ".join(dev.get("allowed_dirs") or [])
+                full_prompt = (
+                    f"<connected_local_pc device=\"{dev['device_name']}\" os=\"{dev['os_info']}\" allowed_dirs=\"{dirs_str}\">\n"
+                    "用户的本地电脑当前已通过 Local Bridge 实时在线连接。如果用户要求查看、读取、修改本地电脑上的文件或目录，"
+                    "请直接调用 MCP 工具 `pc_list_dir`、`pc_read_file`、`pc_write_file`（如已开启命令权限也可调用 `pc_run_command`），无需让用户手动上传文件。\n"
+                    "</connected_local_pc>\n\n"
+                    + full_prompt
+                )
 
         try:
             cmd_lower = prompt.strip().lower()

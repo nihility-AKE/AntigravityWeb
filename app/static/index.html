@@ -92,14 +92,14 @@
 
       <!-- 侧边栏底部状态栏 -->
       <div class="sidebar-bottom">
-        <div id="engine-status-pill" class="engine-badge" title="点击打开引擎授权与全局设置">
-          <span id="engine-dot" class="status-dot"></span>
-          <span id="engine-label">检测引擎…</span>
+        <div id="engine-status-pill" class="engine-badge state-warn" title="点击查看 Google 账号登录状态与授权设置">
+          <span id="engine-dot" class="status-dot warn"></span>
+          <span id="engine-label">检测账号状态…</span>
         </div>
         <div class="bottom-icons">
           <button id="theme-toggle-btn" class="icon-btn" title="切换暗色/亮色主题">🌙</button>
           <button id="open-settings-btn" class="icon-btn" title="系统与项目设置 (Ctrl+,)">⚙️</button>
-          <button id="logout-btn" class="icon-btn" title="退出登录">🚪</button>
+          <button id="logout-btn" class="icon-btn" title="退出网页门禁登录">🚪</button>
         </div>
       </div>
     </aside>
@@ -118,7 +118,14 @@
           </div>
 
           <div class="topbar-right">
-            <span id="layout-mode-badge" class="layout-badge" title="点击切换「软件工程模式 / 知识协作模式」">软件工程模式</span>
+            <button id="bridge-status-btn" class="topbar-btn" title="本地电脑免上传直连读写与桌面会话同步">
+              <span id="bridge-dot" class="status-dot off"></span>
+              <span id="bridge-btn-label" class="hide-xs">本机未接入</span>
+            </button>
+            <button id="quota-btn" class="topbar-btn" title="查看 Gemini / Claude 模型剩余额度与重置倒计时">
+              <span>📊</span><span id="quota-btn-label" class="hide-xs">额度监控</span>
+            </button>
+            <span id="layout-mode-badge" class="layout-badge hide-xs" title="点击切换「软件工程模式 / 知识协作模式」">软件工程模式</span>
             <button id="toggle-overview-btn" class="topbar-btn active" title="显示/隐藏会话概览面板 (Ctrl+Alt+O)">
               <span>📋</span><span class="hide-xs">概览</span>
             </button>
@@ -263,6 +270,10 @@
               <button class="ov-launcher-row" id="ov-open-files">
                 <span id="ov-files-label">📂 项目文件</span>
                 <span class="muted-arrow">›</span>
+              </button>
+              <button class="ov-launcher-row" id="ov-open-localpc">
+                <span>💻 本机电脑文件</span>
+                <span id="ov-localpc-state" class="muted-arrow">未连接 ›</span>
               </button>
               <button class="ov-launcher-row se-only" id="ov-open-terminal">
                 <span>🖥️ 终端命令行</span>
@@ -494,8 +505,18 @@
 
           <!-- Tab 3: 引擎授权与访问密码 -->
           <div id="stab-account" class="stab-content hidden">
-            <h4>反重力引擎授权方式</h4>
-            <p class="hint-text" id="settings-runtime-summary"></p>
+            <h4>Google 账号实时状态与引擎授权</h4>
+            <div id="account-live-card" class="account-live-card">
+              <div>
+                <strong id="account-live-title">正在检测 Google 反重力账号登录状态…</strong>
+                <p class="hint-text" id="settings-runtime-summary" style="margin:3px 0 0;"></p>
+              </div>
+              <div class="account-live-actions">
+                <button type="button" id="account-open-quota-btn" class="mini-btn">📊 查看额度详情</button>
+                <button type="button" id="account-refresh-auth-btn" class="mini-btn">🔄 重新检测</button>
+                <button type="button" id="oauth-logout-btn" class="danger-btn hidden" style="padding:5px 10px;font-size:0.78rem;">🚪 退出/切换 Google 账号</button>
+              </div>
+            </div>
             <label>鉴权模式</label>
             <select id="auth-mode-select" class="select-control full-width">
               <option value="oauth">Google 账号 OAuth 登录（推荐 · 支持一键可视化绑定）</option>
@@ -598,6 +619,52 @@
 
           <div id="settings-toast" class="toast-msg hidden"></div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= 模型额度与重置监控弹窗 ================= -->
+  <div id="quota-modal" class="modal-overlay hidden">
+    <div class="modal-card quota-dialog">
+      <div class="modal-header">
+        <h3>📊 模型额度实时监控</h3>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <button type="button" id="quota-refresh-btn" class="mini-btn">🔄 刷新实时额度</button>
+          <button class="icon-btn modal-close" data-close="quota-modal">✕</button>
+        </div>
+      </div>
+      <div id="quota-account-banner" class="quota-banner"></div>
+      <div id="quota-cards-wrap" class="quota-cards-wrap"></div>
+      <div class="quota-footer-meta">
+        <span id="quota-credits-label">附加点数: --</span>
+        <span id="quota-checked-at">最后更新: --</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= 本地电脑直连桥接与同步向导弹窗 ================= -->
+  <div id="bridge-modal" class="modal-overlay hidden">
+    <div class="modal-card bridge-dialog">
+      <div class="modal-header">
+        <h3>💻 本地电脑免上传直连 & 桌面会话同步</h3>
+        <button class="icon-btn modal-close" data-close="bridge-modal">✕</button>
+      </div>
+      <div id="bridge-status-card" class="account-live-card" style="margin-bottom:12px;"></div>
+      <p class="hint-text">
+        无需把你电脑配置公网 IP，也无需手动上传文件：在你的本地电脑运行配套的轻量连接器 <code>local_bridge.py</code>（Windows 可直接双击 <code>启动本机连接器.bat</code>），即可：
+      </p>
+      <ul class="bridge-feature-list">
+        <li>📂 <strong>免上传直接读写本机文件</strong>：在对话中直接命令反重力读取或修改你电脑授权目录下的任意代码/文档，也可在右侧侧边栏实时浏览与编辑本机文件。</li>
+        <li>🔄 <strong>自动同步本地桌面版对话</strong>：自动增量扫描本机 Antigravity 桌面客户端历史会话，归档至左侧 <strong>「💻 本地电脑同步」</strong> 项目下无缝续聊。</li>
+      </ul>
+      <label>在你的本地电脑执行以下命令（首次运行会引导保存配置）：</label>
+      <div class="code-copy-box">
+        <pre id="bridge-cmd-pre" class="step-out-pre" style="margin:0;color:#e2e8f0;"></pre>
+        <button type="button" id="bridge-copy-cmd-btn" class="mini-btn">📋 复制命令</button>
+      </div>
+      <div class="modal-actions">
+        <button type="button" id="bridge-browse-btn" class="mini-btn hidden">📂 浏览已连接的本机文件</button>
+        <button type="button" id="bridge-check-btn" class="primary-btn">🔄 检测本机连接状态</button>
       </div>
     </div>
   </div>

@@ -36,6 +36,8 @@
       overview_sections: { subagents: true, tasks: true, artifacts: true, modified_files: true, uploads: true },
     },
     runtime: null,
+    quota: null,
+    bridge: { connected: false, devices: [] },
     models: [],
     chatWs: null,
     isStreaming: false,
@@ -192,12 +194,122 @@
     await refreshSystemAndSettings();
     await loadSidebarData();
     ensureChatWebSocket();
+    startBackgroundStatusLoop();
+  }
+
+  let bgLoopTimer = null;
+  function startBackgroundStatusLoop() {
+    clearInterval(bgLoopTimer);
+    bgLoopTimer = setInterval(async () => {
+      if (!state.authenticated) return;
+      try {
+        const prevConnected = !!state.bridge?.connected;
+        const br = await api("/api/bridge/status");
+        state.bridge = br;
+        applyBridgeStatusUI();
+        if (!prevConnected && br.connected) {
+          await loadSidebarData();
+        }
+      } catch (_) {}
+    }, 15000);
+  }
+
+  function ensureValidModelSelection(preferredVal) {
+    const modelSel = $("composer-model-select");
+    if (!modelSel || !modelSel.options.length) return;
+    const target = preferredVal !== undefined ? preferredVal : modelSel.value;
+    const exists = Array.from(modelSel.options).some((opt) => opt.value === target);
+    modelSel.value = exists ? target : "";
+    if (modelSel.selectedIndex === -1) {
+      modelSel.selectedIndex = 0;
+    }
+  }
+
+  function applyAuthAndQuotaUI() {
+    const pill = $("engine-status-pill");
+    const dot = $("engine-dot");
+    const lbl = $("engine-label");
+    const q = state.quota || {};
+    const acct = q.account_state || (state.runtime?.agy_installed ? "signed_out" : "cli_missing");
+
+    pill.classList.remove("state-ok", "state-warn", "state-off");
+    dot.classList.remove("ready", "warn", "off");
+
+    if (acct === "signed_in" || acct === "api_key") {
+      pill.classList.add("state-ok");
+      dot.classList.add("ready");
+      lbl.textContent = q.badge_text || "✅ Google 账号已登录";
+    } else if (acct === "signed_out") {
+      pill.classList.add("state-warn");
+      dot.classList.add("warn");
+      lbl.textContent = "⚠️ 账号未登录 · 点此绑定";
+    } else {
+      pill.classList.add("state-off");
+      dot.classList.add("off");
+      lbl.textContent = q.badge_text || "⚪ 未安装 agy CLI";
+    }
+
+    const qBtnLbl = $("quota-btn-label");
+    if (qBtnLbl) {
+      if (q.primary_percent !== null && q.primary_percent !== undefined) {
+        qBtnLbl.textContent = `额度 ${q.primary_percent}%`;
+      } else if (acct === "signed_out") {
+        qBtnLbl.textContent = "未登录";
+      } else {
+        qBtnLbl.textContent = "额度监控";
+      }
+    }
+
+    const liveCard = $("account-live-card");
+    const liveTitle = $("account-live-title");
+    const logoutGoogleBtn = $("oauth-logout-btn");
+    if (liveCard && liveTitle) {
+      liveCard.classList.remove("ok", "warn");
+      if (acct === "signed_in") {
+        liveCard.classList.add("ok");
+        liveTitle.textContent = q.badge_text || "✅ 已登录 Google 反重力账号（全设备共享已生效）";
+        logoutGoogleBtn?.classList.remove("hidden");
+      } else if (acct === "api_key") {
+        liveCard.classList.add("ok");
+        liveTitle.textContent = "🔑 当前已启用 Gemini API Key 免交互直连模式";
+        logoutGoogleBtn?.classList.add("hidden");
+      } else if (acct === "signed_out") {
+        liveCard.classList.add("warn");
+        liveTitle.textContent = "⚠️ 当前尚未登录 Google 账号 — 请在下方点击「获取 Google 登录链接」完成绑定";
+        logoutGoogleBtn?.classList.add("hidden");
+      } else {
+        liveTitle.textContent = "⚪ 服务器尚未检测到 agy CLI，可使用内置终端安装或配置 API Key";
+        logoutGoogleBtn?.classList.add("hidden");
+      }
+    }
+  }
+
+  function applyBridgeStatusUI() {
+    const br = state.bridge || { connected: false };
+    const dot = $("bridge-dot");
+    const lbl = $("bridge-btn-label");
+    const ovState = $("ov-localpc-state");
+
+    dot?.classList.remove("ready", "warn", "off");
+    if (br.connected && br.active_device) {
+      dot?.classList.add("ready");
+      const dname = br.active_device.device_name || "我的电脑";
+      if (lbl) lbl.textContent = `本机已连 (${dname})`;
+      if (ovState) ovState.innerHTML = `<span style="color:var(--success);font-weight:600;">🟢 ${esc(dname)} ›</span>`;
+    } else {
+      dot?.classList.add("off");
+      if (lbl) lbl.textContent = "本机未接入";
+      if (ovState) ovState.textContent = "未连接 ›";
+    }
   }
 
   // ---- 系统状态、全局设置与界面布局 ----
-  async function refreshSystemAndSettings() {
-    const data = await api("/api/system/status");
+  async function refreshSystemAndSettings(forceRefreshQuota = false) {
+    const qs = forceRefreshQuota ? "?refresh_quota=true" : "";
+    const data = await api(`/api/system/status${qs}`);
     state.runtime = data.runtime;
+    state.quota = data.quota || null;
+    state.bridge = data.bridge || { connected: false, devices: [] };
     state.models = data.models || [];
     state.standaloneProject = data.standalone_project;
     if (data.settings) {
@@ -205,26 +317,15 @@
     }
 
     applyInterfaceLayout(state.settings.interface_layout || "software-engineering");
-
-    const dot = $("engine-dot");
-    const lbl = $("engine-label");
-    if (state.runtime.active_engine === "agy-cli") {
-      dot.classList.add("ready");
-      lbl.textContent = "agy CLI 已就绪";
-    } else if (state.runtime.active_engine === "gemini-rest" || state.runtime.active_engine === "agy-sdk") {
-      dot.classList.add("ready");
-      lbl.textContent = "Gemini API 已就绪";
-    } else {
-      dot.classList.remove("ready");
-      lbl.textContent = "演示模式 · 待授权";
-    }
+    applyAuthAndQuotaUI();
+    applyBridgeStatusUI();
 
     const modelSel = $("composer-model-select");
     const prev = modelSel.value;
     modelSel.innerHTML = state.models
       .map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`)
       .join("");
-    if (prev) modelSel.value = prev;
+    ensureValidModelSelection(prev);
 
     const ovSecs = state.settings.overview_sections || {};
     document.querySelectorAll("[data-ov-sec]").forEach((cb) => {
@@ -359,6 +460,7 @@
     state.messages = [];
     state.artifacts = [];
     $("composer-project-select").value = state.activeProjectId;
+    ensureValidModelSelection($("composer-model-select").value);
 
     const proj = state.projects.find((p) => p.id === state.activeProjectId);
     $("active-conv-title").textContent = "新建对话";
@@ -383,7 +485,7 @@
     $("active-conv-title").textContent = displayConvTitle(conv.title);
     $("active-scope-badge").textContent = conv.is_standalone ? "独立临时空间" : displayProjName(conv.project_name);
     $("composer-project-select").value = state.activeProjectId;
-    $("composer-model-select").value = conv.model || "";
+    ensureValidModelSelection(conv.model || "");
     $("composer-effort-select").value = conv.effort || "";
     $("composer-preset-select").value = conv.permission_mode || "inherit";
 
@@ -889,6 +991,16 @@
       return;
     }
 
+    if (tab.type === "local_pc") {
+      await renderLocalPcExplorerPane(tab, pane);
+      return;
+    }
+
+    if (tab.type === "local_editor") {
+      await renderLocalPcEditorPane(tab, pane);
+      return;
+    }
+
     if (tab.type === "artifact") {
       renderArtifactTabPane(tab, pane);
       return;
@@ -1007,6 +1119,171 @@
       title: `📄 ${relPath.split("/").pop()}`,
       data: { rel_path: relPath },
     });
+  }
+
+  // ---- 本机电脑免上传文件浏览器与直连编辑器 (Local PC Bridge) ----
+  function openLocalPcAction() {
+    if (state.bridge && state.bridge.connected) {
+      openOrActivateTab({
+        id: "localpc-main",
+        type: "local_pc",
+        title: "💻 本机文件",
+        data: { path: "" },
+        refresh: true,
+      });
+    } else {
+      openBridgeModal();
+    }
+  }
+
+  async function renderLocalPcExplorerPane(tab, pane) {
+    const curPath = tab.data.path || "";
+    pane.innerHTML = `<div class="pane-scroll" style="color:var(--text-muted);font-size:0.82rem;">⏳ 正在读取本机目录…</div>`;
+    try {
+      const resp = await api("/api/bridge/rpc", {
+        method: "POST",
+        body: JSON.stringify({ method: "pc_list_dir", params: { path: curPath } }),
+      });
+      const data = resp.result || { current_path: "", entries: [] };
+      const devName = state.bridge?.active_device?.device_name || "本地电脑";
+      const roots = state.bridge?.active_device?.allowed_dirs || [];
+
+      const computeParent = (p) => {
+        if (!p) return null;
+        const norm = p.replace(/[\\/]+$/, "");
+        if (roots.some((r) => r.replace(/[\\/]+$/, "").toLowerCase() === norm.toLowerCase())) {
+          return "";
+        }
+        const idx = Math.max(norm.lastIndexOf("/"), norm.lastIndexOf("\\"));
+        return idx > 0 ? norm.slice(0, idx) : "";
+      };
+      const parentPath = computeParent(data.current_path);
+
+      pane.innerHTML = `
+        <div class="pane-toolbar">
+          <div style="display:flex;gap:5px;align-items:center;min-width:0;">
+            <button class="mini-btn" data-pcup="1" title="返回上级" ${parentPath === null ? "disabled" : ""}>⬆️</button>
+            <code style="font-size:0.76rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(data.current_path || `💻 ${devName} 授权根目录`)}</code>
+          </div>
+          <div style="display:flex;gap:5px;">
+            <button class="mini-btn" data-pcguide="1">📖 连接设置</button>
+            <button class="mini-btn" data-pcref="1" title="刷新">🔄</button>
+          </div>
+        </div>
+        <div class="pane-scroll">
+          ${
+            data.entries.length
+              ? data.entries
+                  .map(
+                    (e) => `
+                <div class="ov-item" data-pcentry="${esc(e.path)}" data-pctype="${esc(e.type)}">
+                  <span class="ov-item-name">${e.type === "dir" ? "📁" : "📄"} ${esc(e.name)}</span>
+                  <div style="display:flex;gap:4px;align-items:center;">
+                    <button class="mini-act" data-pcquote="${esc(e.path)}" title="引用该本机路径到对话输入框">@ 引用</button>
+                  </div>
+                </div>
+              `
+                  )
+                  .join("")
+              : `<div style="color:var(--text-muted);font-size:0.82rem;padding:16px;">该本机目录为空</div>`
+          }
+        </div>
+      `;
+
+      pane.querySelector("[data-pcup]")?.addEventListener("click", () => {
+        if (parentPath !== null) {
+          tab.data.path = parentPath;
+          renderLocalPcExplorerPane(tab, pane);
+        }
+      });
+      pane.querySelector("[data-pcref]")?.addEventListener("click", () => renderLocalPcExplorerPane(tab, pane));
+      pane.querySelector("[data-pcguide]")?.addEventListener("click", () => openBridgeModal());
+      pane.querySelectorAll("[data-pcentry]").forEach((row) => {
+        row.addEventListener("click", (ev) => {
+          const qBtn = ev.target.closest("[data-pcquote]");
+          if (qBtn) {
+            ev.stopPropagation();
+            const fullP = qBtn.dataset.pcquote;
+            const shortName = fullP.split(/[\\/]/).pop() || fullP;
+            addContextChip({ kind: "file", label: `💻 ${shortName}`, value: `本机电脑路径: ${fullP}` });
+            return;
+          }
+          if (row.dataset.pctype === "dir") {
+            tab.data.path = row.dataset.pcentry;
+            renderLocalPcExplorerPane(tab, pane);
+          } else {
+            openLocalPcFileTab(row.dataset.pcentry);
+          }
+        });
+      });
+    } catch (err) {
+      pane.innerHTML = `
+        <div class="pane-scroll">
+          <div class="alert-error">${esc(err.message)}</div>
+          <button class="primary-btn" id="pc-err-guide-${tab.id}">打开本机连接向导</button>
+        </div>
+      `;
+      pane.querySelector(`#pc-err-guide-${tab.id}`)?.addEventListener("click", () => openBridgeModal());
+    }
+  }
+
+  function openLocalPcFileTab(fullLocalPath) {
+    const safeId = "pcfile-" + fullLocalPath.replace(/[^a-zA-Z0-9_-]/g, "_").slice(-48);
+    const shortName = fullLocalPath.split(/[\\/]/).pop() || fullLocalPath;
+    openOrActivateTab({
+      id: safeId,
+      type: "local_editor",
+      title: `💻 ${shortName}`,
+      data: { path: fullLocalPath },
+      refresh: true,
+    });
+  }
+
+  async function renderLocalPcEditorPane(tab, pane) {
+    const fullPath = tab.data.path;
+    pane.innerHTML = `<div class="pane-scroll" style="color:var(--text-muted);font-size:0.82rem;">⏳ 正在从本机读取文件…</div>`;
+    try {
+      const resp = await api("/api/bridge/rpc", {
+        method: "POST",
+        body: JSON.stringify({ method: "pc_read_file", params: { path: fullPath } }),
+      });
+      const fdata = resp.result || {};
+      pane.innerHTML = `
+        <div class="pane-toolbar">
+          <code style="font-size:0.75rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">💻 ${esc(fdata.path || fullPath)}</code>
+          <div style="display:flex;gap:5px;">
+            <button class="mini-btn" data-pced-quote="1">@ 引用到对话</button>
+            <button class="primary-btn" style="padding:4px 10px;font-size:0.78rem;" data-pced-save="1">💾 直接保存回本机</button>
+          </div>
+        </div>
+        <textarea class="code-editor" spellcheck="false"></textarea>
+      `;
+      const ta = pane.querySelector(".code-editor");
+      ta.value = fdata.content || "";
+      const saveBtn = pane.querySelector("[data-pced-save]");
+      const doSavePc = async () => {
+        saveBtn.textContent = "保存中…";
+        await api("/api/bridge/rpc", {
+          method: "POST",
+          body: JSON.stringify({ method: "pc_write_file", params: { path: fullPath, content: ta.value } }),
+        });
+        saveBtn.textContent = "✅ 已写回本机";
+        setTimeout(() => (saveBtn.textContent = "💾 直接保存回本机"), 1400);
+      };
+      saveBtn.addEventListener("click", doSavePc);
+      ta.addEventListener("keydown", (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+          e.preventDefault();
+          doSavePc();
+        }
+      });
+      pane.querySelector("[data-pced-quote]").addEventListener("click", () => {
+        const shortName = fullPath.split(/[\\/]/).pop() || fullPath;
+        addContextChip({ kind: "file", label: `💻 ${shortName}`, value: `本机电脑路径: ${fullPath}` });
+      });
+    } catch (err) {
+      pane.innerHTML = `<div class="pane-scroll"><div class="alert-error">${esc(err.message)}</div></div>`;
+    }
   }
 
   async function renderFileEditorPane(tab, pane) {
@@ -1408,6 +1685,12 @@
       liveTurn = null;
       setStreamingState(false);
       refreshWorkspaceReviewAndOverview();
+      api("/api/system/quota?refresh=true")
+        .then((q) => {
+          state.quota = q;
+          applyAuthAndQuotaUI();
+        })
+        .catch(() => {});
 
       if (state.queuedPrompt) {
         const next = state.queuedPrompt;
@@ -1521,6 +1804,8 @@
     const commands = [
       { label: "＋ 新建项目对话", sub: "在当前项目下开启新对话", act: () => startBlankConversation(state.activeProjectId) },
       { label: "✨ 新建独立临时对话", sub: "不绑定具体项目目录", act: () => startBlankConversation("standalone") },
+      { label: "📊 查看模型剩余额度与重置时间", sub: "Gemini / Claude 5小时与周额度监控", act: () => openQuotaModal(true) },
+      { label: "💻 本地电脑免上传文件直连 & 桌面同步", sub: "浏览读写本机目录或查看连接命令", act: () => openLocalPcAction() },
       { label: "🖥️ 打开新终端标签页", sub: "Ctrl+Shift+B", act: () => spawnNewTerminalTab() },
       { label: "🔀 打开代码变更审查 (Review)", sub: "查看工作区 Unified Diff", act: () => openOrActivateTab({ id: "review-main", type: "review", title: "🔀 变更审查", refresh: true }) },
       { label: "🌗 切换「软件工程模式 / 知识协作模式」", sub: "切换界面布局密度", act: () => toggleLayoutQuick() },
@@ -1627,6 +1912,160 @@
     const el = $("settings-toast");
     el.textContent = msg;
     el.classList.remove("hidden");
+  }
+
+  // ---- 模型额度实时监控弹窗 ----
+  function formatResetCountdown(isoStr) {
+    if (!isoStr) return "";
+    const resetMs = Date.parse(isoStr);
+    if (Number.isNaN(resetMs)) return "";
+    const diffMin = Math.round((resetMs - Date.now()) / 60000);
+    const dt = new Date(resetMs);
+    const pad = (n) => String(n).padStart(2, "0");
+    const clock = `${pad(dt.getMonth() + 1)}/${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+    if (diffMin <= 0) return `即将重置 (${clock})`;
+    if (diffMin < 60) return `${diffMin} 分钟后重置 (${clock})`;
+    const hrs = Math.floor(diffMin / 60);
+    const mins = diffMin % 60;
+    if (hrs < 24) return `${hrs} 小时 ${mins} 分后重置 (${clock})`;
+    const days = Math.floor(hrs / 24);
+    const remHrs = hrs % 24;
+    return `${days} 天 ${remHrs} 小时后重置 (${clock})`;
+  }
+
+  async function openQuotaModal(forceRefresh = false) {
+    $("quota-modal").classList.remove("hidden");
+    renderQuotaModal();
+    if (forceRefresh || !state.quota) {
+      const btn = $("quota-refresh-btn");
+      if (btn) btn.textContent = "⏳ 刷新中…";
+      try {
+        state.quota = await api("/api/system/quota?refresh=true");
+        applyAuthAndQuotaUI();
+        renderQuotaModal();
+      } finally {
+        if (btn) btn.textContent = "🔄 刷新实时额度";
+      }
+    }
+  }
+
+  function renderQuotaModal() {
+    const q = state.quota || {};
+    const banner = $("quota-account-banner");
+    const wrap = $("quota-cards-wrap");
+    const acct = q.account_state || "signed_out";
+
+    if (acct === "signed_in") {
+      banner.innerHTML = `
+        <span>🟢 <strong>Google 反重力账号已登录</strong>（所有已登录网页的手机/电脑共享此额度）</span>
+        <button type="button" class="mini-btn" id="qm-switch-acct">账号设置</button>
+      `;
+    } else if (acct === "api_key") {
+      banner.innerHTML = `
+        <span>🔑 <strong>当前使用 Gemini API Key 直连模式</strong>（按 Google AI Studio 配额计费）</span>
+        <button type="button" class="mini-btn" id="qm-switch-acct">切换模式</button>
+      `;
+    } else if (acct === "signed_out") {
+      banner.innerHTML = `
+        <span style="color:#fcd34d;">⚠️ <strong>尚未登录 Google 反重力账号</strong> — 绑定后即可查看实时额度并开始对话</span>
+        <button type="button" class="primary-btn" style="padding:5px 11px;font-size:0.78rem;" id="qm-bind-now">🔗 立即绑定账号</button>
+      `;
+    } else {
+      banner.innerHTML = `<span>⚪ 服务器未检测到 <code>agy</code> CLI，请先安装或配置 API Key。</span>`;
+    }
+
+    banner.querySelector("#qm-switch-acct")?.addEventListener("click", () => {
+      $("quota-modal").classList.add("hidden");
+      openSettingsModal("account");
+    });
+    banner.querySelector("#qm-bind-now")?.addEventListener("click", () => {
+      $("quota-modal").classList.add("hidden");
+      openSettingsModal("account");
+    });
+
+    const quotas = q.quotas || [];
+    if (!quotas.length) {
+      wrap.innerHTML =
+        acct === "signed_in"
+          ? `<div class="quota-group-card"><div class="hint-text">暂未读取到细分模型额度数据，请点击右上角「🔄 刷新实时额度」重试。</div></div>`
+          : `<div class="quota-group-card"><div class="hint-text">完成 Google OAuth 账号登录后，此处将实时展示 Gemini 系列与 Claude / GPT 模型的 5 小时窗口及每周剩余百分比与重置倒计时。</div></div>`;
+    } else {
+      const grouped = {};
+      quotas.forEach((item) => {
+        if (!grouped[item.group]) grouped[item.group] = [];
+        grouped[item.group].push(item);
+      });
+      wrap.innerHTML = Object.entries(grouped)
+        .map(([grpName, rows]) => {
+          const rowsHtml = rows
+            .map((r) => {
+              const pct = Math.max(0, Math.min(100, Number(r.percent) || 0));
+              const tier = pct >= 50 ? "high" : pct >= 20 ? "mid" : "low";
+              const resetNote = formatResetCountdown(r.reset_at);
+              return `
+                <div class="quota-row">
+                  <div class="quota-row-hdr">
+                    <span>${esc(r.window)}</span>
+                    <span class="quota-pct ${tier}">${pct}%</span>
+                  </div>
+                  <div class="quota-bar-track">
+                    <div class="quota-bar-fill ${tier}" style="width:${pct}%;"></div>
+                  </div>
+                  ${resetNote ? `<div class="quota-reset-note">⏱ ${esc(resetNote)}</div>` : ""}
+                </div>
+              `;
+            })
+            .join("");
+          return `<div class="quota-group-card"><div class="quota-group-title">🤖 ${esc(grpName)}</div>${rowsHtml}</div>`;
+        })
+        .join("");
+    }
+
+    $("quota-credits-label").textContent =
+      q.credits_remaining !== null && q.credits_remaining !== undefined
+        ? `AI 附加点数 (Credits): ${q.credits_remaining}`
+        : "AI 附加点数: --";
+    $("quota-checked-at").textContent = `最后更新: ${q.checked_at || "--"}`;
+  }
+
+  // ---- 本地电脑免上传直连与桌面同步向导弹窗 ----
+  async function openBridgeModal() {
+    $("bridge-modal").classList.remove("hidden");
+    try {
+      state.bridge = await api("/api/bridge/status");
+      applyBridgeStatusUI();
+    } catch (_) {}
+    renderBridgeModal();
+  }
+
+  function renderBridgeModal() {
+    const br = state.bridge || { connected: false };
+    const card = $("bridge-status-card");
+    const browseBtn = $("bridge-browse-btn");
+    const srv = window.location.origin;
+    $("bridge-cmd-pre").textContent = `python local_bridge.py --server ${srv} --allow-dir "D:\\你的本地目录"`;
+
+    card.classList.remove("ok", "warn");
+    if (br.connected && br.active_device) {
+      const d = br.active_device;
+      card.classList.add("ok");
+      card.innerHTML = `
+        <div>
+          <strong>🟢 本机已在线：${esc(d.device_name)} (${esc(d.os_info)})</strong>
+          <p class="hint-text" style="margin:3px 0 0;">已授权读写目录：<code>${esc((d.allowed_dirs || []).join(" , "))}</code></p>
+        </div>
+      `;
+      browseBtn.classList.remove("hidden");
+    } else {
+      card.classList.add("warn");
+      card.innerHTML = `
+        <div>
+          <strong>⚪ 当前尚未检测到本机桥接器在线</strong>
+          <p class="hint-text" style="margin:3px 0 0;">在你的 Windows / Mac 电脑双击运行 <code>启动本机连接器.bat</code> 或执行下方命令即可秒连。</p>
+        </div>
+      `;
+      browseBtn.classList.add("hidden");
+    }
   }
 
   function closeMobileSidebar() {
@@ -1766,6 +2205,34 @@
     });
 
     $("layout-mode-badge").addEventListener("click", toggleLayoutQuick);
+    $("quota-btn").addEventListener("click", () => openQuotaModal(false));
+    $("quota-refresh-btn").addEventListener("click", () => openQuotaModal(true));
+    $("bridge-status-btn").addEventListener("click", () => openLocalPcAction());
+    $("bridge-copy-cmd-btn").addEventListener("click", () => {
+      navigator.clipboard?.writeText($("bridge-cmd-pre").textContent || "");
+      const b = $("bridge-copy-cmd-btn");
+      b.textContent = "已复制 ✓";
+      setTimeout(() => (b.textContent = "📋 复制命令"), 1200);
+    });
+    $("bridge-check-btn").addEventListener("click", async () => {
+      const btn = $("bridge-check-btn");
+      btn.textContent = "⏳ 检测中…";
+      try {
+        state.bridge = await api("/api/bridge/status");
+        applyBridgeStatusUI();
+        renderBridgeModal();
+        if (state.bridge.connected) {
+          await loadSidebarData();
+        }
+      } finally {
+        btn.textContent = "🔄 检测本机连接状态";
+      }
+    });
+    $("bridge-browse-btn").addEventListener("click", () => {
+      $("bridge-modal").classList.add("hidden");
+      openOrActivateTab({ id: "localpc-main", type: "local_pc", title: "💻 本机文件", data: { path: "" }, refresh: true });
+    });
+
     $("toggle-overview-btn").addEventListener("click", () => {
       state.overviewOpen = !state.overviewOpen;
       renderOverviewPanel();
@@ -1803,6 +2270,7 @@
     $("ov-open-files").addEventListener("click", () => {
       openOrActivateTab({ id: "files-main", type: "files", title: "📂 项目文件", data: { dir: "" }, refresh: true });
     });
+    $("ov-open-localpc").addEventListener("click", () => openLocalPcAction());
     $("ov-open-terminal").addEventListener("click", spawnNewTerminalTab);
     $("ov-open-plugins").addEventListener("click", () => switchSurface("customizations"));
 
@@ -2095,6 +2563,27 @@
 
     $("open-settings-btn").addEventListener("click", () => openSettingsModal("general"));
     $("engine-status-pill").addEventListener("click", () => openSettingsModal("account"));
+    $("account-open-quota-btn").addEventListener("click", () => {
+      $("settings-modal").classList.add("hidden");
+      openQuotaModal(true);
+    });
+    $("account-refresh-auth-btn").addEventListener("click", async () => {
+      const btn = $("account-refresh-auth-btn");
+      btn.textContent = "⏳ 检测中…";
+      try {
+        await refreshSystemAndSettings(true);
+        showSettingsToast("✅ 已刷新 Google 账号登录状态与实时额度！");
+      } finally {
+        btn.textContent = "🔄 重新检测";
+      }
+    });
+    $("oauth-logout-btn").addEventListener("click", async () => {
+      if (!confirm("确认退出当前服务器绑定的 Google 反重力账号吗？退出后可重新绑定其他账号。")) return;
+      const res = await api("/api/system/oauth/logout", { method: "POST" });
+      state.quota = res.quota || null;
+      applyAuthAndQuotaUI();
+      showSettingsToast("🚪 已退出当前 Google 账号，可点击下方「获取 Google 登录链接」绑定新账号。");
+    });
     document.querySelectorAll(".settings-tab-btn").forEach((b) => {
       b.addEventListener("click", () => switchSettingsTab(b.dataset.stab));
     });
@@ -2278,6 +2767,8 @@
       if (e.key === "Escape") {
         $("palette-modal").classList.add("hidden");
         $("settings-modal").classList.add("hidden");
+        $("quota-modal").classList.add("hidden");
+        $("bridge-modal").classList.add("hidden");
         $("mention-popover").classList.add("hidden");
         $("slash-popover").classList.add("hidden");
         return;

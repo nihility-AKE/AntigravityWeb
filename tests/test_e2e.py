@@ -14,7 +14,9 @@ os.environ["AGYWEB_PROJECTS_ROOT"] = str(Path(_TMP_DIR) / "projects")
 os.environ["AGYWEB_PASSWORD"] = "TestPass#2026"
 
 from fastapi.testclient import TestClient  # noqa: E402
-from app.main import app  # noqa: E402
+from app.main import app, bridge_mgr  # noqa: E402
+from local_bridge import _execute_local_rpc  # noqa: E402
+import threading  # noqa: E402
 
 
 def run_all_tests() -> None:
@@ -134,11 +136,121 @@ def run_all_tests() -> None:
         with client.websocket_connect(f"/ws/terminal?project_id={proj_id}") as term_ws:
             assert term_ws.receive_json()["type"] == "output"
 
-        # 11. Verify LF line endings on Linux scripts
-        for script_rel in ("install.sh", "uninstall.sh", "scripts/agyweb", "scripts/agyweb.service"):
-            assert b"\r\n" not in (ROOT_DIR / script_rel).read_bytes()
+        # 11. Quota Monitor & True 3-State Auth Status + Model List Parsing
+        sys_st = client.get("/api/system/status").json()
+        assert "quota" in sys_st and "bridge" in sys_st
+        assert sys_st["models"] and sys_st["models"][0]["id"] == ""
+        q_data = client.get("/api/system/quota", params={"refresh": "false"}).json()
+        assert q_data["account_state"] in ("signed_in", "signed_out", "api_key", "cli_missing")
+        assert isinstance(q_data["badge_text"], str) and len(q_data["badge_text"]) > 0
 
-    print("✅ ALL 11 ANTIGRAVITY 2.0 E2E TEST SUITES PASSED!")
+        # 12. Local PC Reverse WebSocket Bridge + Direct File Read/Write + Loopback MCP RPC
+        pc_allowed = Path(_TMP_DIR) / "mock_local_pc"
+        pc_allowed.mkdir(parents=True, exist_ok=True)
+        (pc_allowed / "hello.txt").write_text("from-local-pc", encoding="utf-8")
+
+        with client.websocket_connect("/ws/local-bridge") as b_ws:
+            b_ws.send_json(
+                {
+                    "device_name": "Test-WinPC",
+                    "os_info": "Windows 11",
+                    "allowed_dirs": [str(pc_allowed)],
+                    "commands_enabled": False,
+                }
+            )
+            ack = b_ws.receive_json()
+            assert ack["type"] == "hello_ack"
+
+            br_st = client.get("/api/bridge/status").json()
+            assert br_st["connected"] is True and br_st["active_device"]["device_name"] == "Test-WinPC"
+
+            def _responder() -> None:
+                for _ in range(4):
+                    req = b_ws.receive_json()
+                    if req.get("type") != "rpc_request":
+                        continue
+                    try:
+                        res = _execute_local_rpc(req["method"], req["params"], [pc_allowed], False)
+                        b_ws.send_json({"type": "rpc_response", "id": req["id"], "ok": True, "result": res})
+                    except Exception as exc:
+                        b_ws.send_json({"type": "rpc_response", "id": req["id"], "ok": False, "error": str(exc)})
+
+            t = threading.Thread(target=_responder, daemon=True)
+            t.start()
+
+            r_list = client.post("/api/bridge/rpc", json={"method": "pc_list_dir", "params": {"path": str(pc_allowed)}})
+            assert r_list.status_code == 200 and any(e["name"] == "hello.txt" for e in r_list.json()["result"]["entries"])
+
+            r_read = client.post(
+                "/api/bridge/rpc",
+                json={"method": "pc_read_file", "params": {"path": str(pc_allowed / "hello.txt")}},
+            )
+            assert r_read.status_code == 200 and r_read.json()["result"]["content"] == "from-local-pc"
+
+            r_write = client.post(
+                "/api/internal/bridge-rpc",
+                headers={"X-Bridge-Secret": bridge_mgr.internal_secret},
+                json={
+                    "method": "pc_write_file",
+                    "params": {"path": str(pc_allowed / "written_by_cloud.py"), "content": "x = 42\n"},
+                },
+            )
+            assert r_write.status_code == 200 and (pc_allowed / "written_by_cloud.py").read_text(encoding="utf-8") == "x = 42\n"
+
+            # Verify sandbox blocks paths outside allowed_dirs
+            r_deny = client.post(
+                "/api/bridge/rpc",
+                json={"method": "pc_read_file", "params": {"path": str(Path(_TMP_DIR) / "outside.txt")}},
+            )
+            assert r_deny.status_code == 400
+            t.join(timeout=5.0)
+
+        # 13. Incremental Desktop Conversation Sync
+        sync_res = client.post(
+            "/api/sync/desktop-conversations",
+            json={
+                "device_name": "Test-WinPC",
+                "conversations": [
+                    {
+                        "id": "desk-conv-001",
+                        "title": "本地桌面同步测试会话",
+                        "messages": [
+                            {"step_index": 1, "role": "user", "content": "帮我检查本地配置"},
+                            {"step_index": 2, "role": "assistant", "content": "本地配置检查完毕！"},
+                        ],
+                    }
+                ],
+            },
+        )
+        assert sync_res.status_code == 200 and sync_res.json()["messages_added"] == 2
+        synced_detail = client.get("/api/conversations/pcsync-desk-conv-001")
+        assert synced_detail.status_code == 200 and len(synced_detail.json()["messages"]) == 2
+
+        # 14. Verify stdio MCP server (local_pc_mcp.py) JSON-RPC 2.0 protocol
+        import json as _json
+        import subprocess as _sp
+        mcp_in = "\n".join(
+            [
+                _json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+                _json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+            ]
+        ) + "\n"
+        mcp_proc = _sp.run(
+            [sys.executable, str(ROOT_DIR / "app" / "local_pc_mcp.py")],
+            input=mcp_in,
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        assert mcp_proc.returncode == 0
+        mcp_lines = [_json.loads(ln) for ln in mcp_proc.stdout.strip().splitlines() if ln.strip()]
+        assert len(mcp_lines) == 2 and any(t["name"] == "pc_read_file" for t in mcp_lines[1]["result"]["tools"])
+
+        # 15. Verify LF line endings on Linux scripts
+        for script_rel in ("install.sh", "uninstall.sh", "scripts/agyweb", "scripts/agyweb.service"):
+            assert b"\r\n" not in (ROOT_DIR / script_rel).read_bytes(), f"CRLF found in {script_rel}"
+
+    print("✅ ALL 15 ANTIGRAVITY 2.0 E2E TEST SUITES PASSED!")
 
 
 if __name__ == "__main__":
