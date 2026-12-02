@@ -115,7 +115,7 @@ echo "${CHOSEN_PORT}" > "${DATA_DIR}/port"
 
 INIT_PASSWORD=""
 if [[ ! -f "${DATA_DIR}/auth.json" ]]; then
-  INIT_PASSWORD="$(tr -dc 'A-HJ-NP-Za-km-z2-9' </dev/urandom | head -c 14 || true)"
+  INIT_PASSWORD="${AGYWEB_PASSWORD:-$(tr -dc 'A-HJ-NP-Za-km-z2-9' </dev/urandom | head -c 14 || true)}"
   su - "${APP_USER}" -c "AGYWEB_DATA_DIR='${DATA_DIR}' '${APP_DIR}/.venv/bin/python' '${APP_DIR}/run.py' --set-password '${INIT_PASSWORD}'" >/dev/null
   echo "${INIT_PASSWORD}" > "${DATA_DIR}/initial_password.txt"
   chown "${APP_USER}:${APP_USER}" "${DATA_DIR}/initial_password.txt"
@@ -124,8 +124,8 @@ elif [[ -f "${DATA_DIR}/initial_password.txt" ]]; then
   INIT_PASSWORD="$(cat "${DATA_DIR}/initial_password.txt")"
 fi
 
-cp "${APP_DIR}/scripts/agyweb" /usr/local/bin/agyweb
-chmod 755 /usr/local/bin/agyweb
+install -m 755 "${APP_DIR}/scripts/agyweb" /usr/local/bin/agyweb.new
+mv -f /usr/local/bin/agyweb.new /usr/local/bin/agyweb
 
 sed "s/3001/${CHOSEN_PORT}/g" "${APP_DIR}/scripts/agyweb.service" > /etc/systemd/system/agyweb.service
 systemctl daemon-reload

@@ -227,15 +227,28 @@ cmd_domain() {
     exit 1
   fi
 
-  echo "⏳ 正在绑定 CNAME DNS 解析记录..."
-  local dns_resp dns_id
-  dns_resp="$(curl -sS -X POST "https://api.cloudflare.com/client/v4/zones/${zone_id}/dns_records" \
+  echo "⏳ 正在绑定 CNAME DNS 解析记录 (自动兼容已有同名记录覆盖更新)..."
+  local existing_lookup existing_dns_id dns_resp dns_id dns_payload
+  dns_payload="$(jq -n --arg name "${fqdn}" --arg target "${tunnel_id}.cfargotunnel.com" '{type:"CNAME", name:$name, content:$target, proxied:true, ttl:1}')"
+  existing_lookup="$(curl -sS -X GET "https://api.cloudflare.com/client/v4/zones/${zone_id}/dns_records?name=${fqdn}" \
     -H "Authorization: Bearer ${api_token}" \
-    -H "Content-Type: application/json" \
-    --data "$(jq -n --arg name "${fqdn}" --arg target "${tunnel_id}.cfargotunnel.com" '{type:"CNAME", name:$name, content:$target, proxied:true, ttl:1}')")"
+    -H "Content-Type: application/json" || echo '{}')"
+  existing_dns_id="$(echo "${existing_lookup}" | jq -r '.result[0].id // empty' 2>/dev/null || true)"
+
+  if [[ -n "${existing_dns_id}" ]]; then
+    dns_resp="$(curl -sS -X PUT "https://api.cloudflare.com/client/v4/zones/${zone_id}/dns_records/${existing_dns_id}" \
+      -H "Authorization: Bearer ${api_token}" \
+      -H "Content-Type: application/json" \
+      --data "${dns_payload}")"
+  else
+    dns_resp="$(curl -sS -X POST "https://api.cloudflare.com/client/v4/zones/${zone_id}/dns_records" \
+      -H "Authorization: Bearer ${api_token}" \
+      -H "Content-Type: application/json" \
+      --data "${dns_payload}")"
+  fi
 
   if [[ "$(echo "${dns_resp}" | jq -r '.success')" != "true" ]]; then
-    echo "❌ 创建 DNS 记录失败: $(echo "${dns_resp}" | jq -c '.errors')" >&2
+    echo "❌ 创建/更新 DNS 记录失败: $(echo "${dns_resp}" | jq -c '.errors')" >&2
     exit 1
   fi
   dns_id="$(echo "${dns_resp}" | jq -r '.result.id')"
@@ -349,25 +362,28 @@ cmd_update() {
   rm -rf /tmp/agyweb_update
   chown -R "${APP_USER}:${APP_USER}" "${APP_DIR}"
   su - "${APP_USER}" -c "'${APP_DIR}/.venv/bin/pip' install -r '${APP_DIR}/requirements.txt' -q --no-cache-dir"
-  cp "${APP_DIR}/scripts/agyweb" /usr/local/bin/agyweb
-  chmod 755 /usr/local/bin/agyweb
+  # Atomic mv replacement prevents Bash from reading shifted byte offsets in a running script
+  install -m 755 "${APP_DIR}/scripts/agyweb" /usr/local/bin/agyweb.new
+  mv -f /usr/local/bin/agyweb.new /usr/local/bin/agyweb
   systemctl restart "${SERVICE_NAME}"
   echo "✅ AntigravityWeb 已更新至最新版本并重启完成！"
+  exit 0
 }
 
-case "${1:-help}" in
-  status)    cmd_status ;;
-  logs)      shift; cmd_logs "$@" ;;
-  password)  shift; cmd_password "$@" ;;
-  domain)    shift; cmd_domain "$@" ;;
-  doctor)    cmd_doctor ;;
-  update)    cmd_update ;;
-  restart)   require_root "restart"; systemctl restart "${SERVICE_NAME}"; echo "✅ 已重启" ;;
-  stop)      require_root "stop"; systemctl stop "${SERVICE_NAME}"; echo "⏹️ 已停止" ;;
-  start)     require_root "start"; systemctl start "${SERVICE_NAME}"; echo "▶️ 已启动" ;;
-  uninstall) shift; cmd_uninstall "$@" ;;
-  *)
-    cat <<EOF
+main() {
+  case "${1:-help}" in
+    status)    cmd_status ;;
+    logs)      shift; cmd_logs "$@" ;;
+    password)  shift; cmd_password "$@" ;;
+    domain)    shift; cmd_domain "$@" ;;
+    doctor)    cmd_doctor ;;
+    update)    cmd_update ;;
+    restart)   require_root "restart"; systemctl restart "${SERVICE_NAME}"; echo "✅ 已重启" ;;
+    stop)      require_root "stop"; systemctl stop "${SERVICE_NAME}"; echo "⏹️ 已停止" ;;
+    start)     require_root "start"; systemctl start "${SERVICE_NAME}"; echo "▶️ 已启动" ;;
+    uninstall) shift; cmd_uninstall "$@" ;;
+    *)
+      cat <<EOF
 AntigravityWeb 管理工具 (agyweb)
 
 用法:
@@ -382,5 +398,9 @@ AntigravityWeb 管理工具 (agyweb)
   sudo agyweb restart|start|stop         管理后台服务
   sudo agyweb uninstall [-y] [--delete-projects]  一键彻底卸载 AntigravityWeb
 EOF
-    ;;
-esac
+      ;;
+  esac
+}
+
+main "$@"
+exit 0
